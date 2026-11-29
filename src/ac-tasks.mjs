@@ -96,7 +96,7 @@ export function createTaskService(db, options = {}) {
   migrateTasks(db);
   const { authorize = () => false, verifyEvidence = () => false, recoveryBlockers = () => undefined,
     onLease = () => true, verifyRuntimePause = () => false, canDispatch = () => true,
-    isGateCurrent = () => true, captureExecutionLedger, clock = Date.now } = options;
+    isGateCurrent = () => true, captureExecutionLedger, isQuarantined = () => false, clock = Date.now } = options;
   const now = () => {
     const time = clock();
     if (!Number.isSafeInteger(time) || time < 0) fail('INVALID_CLOCK', 'Task clock must return epoch milliseconds');
@@ -154,7 +154,7 @@ export function createTaskService(db, options = {}) {
     ) SELECT p.*,d.required_artifacts FROM ancestors a
       JOIN ac_task_dependency d ON d.successor_id=a.id JOIN ac_task p ON p.task_id=d.predecessor_id`).all(taskId);
     return unmet.every(dep => {
-      if (dep.state !== 'completed') return false;
+      if (dep.state !== 'completed' || isQuarantined(dep.task_id) === true) return false;
       const accepted = gates(dep.task_id).filter(gate => gate.phase === 'finish' || gate.phase === 'start');
       if (!accepted.some(gate => gate.gate === 'acceptance') || accepted.some(gate => !approvedGate(dep, gate))) return false;
       const artifacts = new Set(parse(dep.result_artifacts));
@@ -166,7 +166,8 @@ export function createTaskService(db, options = {}) {
   function blockers(task) {
     if (stopped()) return ['emergency_stop'];
     const result = [];
-    if (canDispatch() !== true) result.push('operating_mode');
+    if (canDispatch(taskView(task)) !== true) result.push('operating_mode');
+    if (isQuarantined(task.task_id) === true) result.push('security_quarantine');
     if (task.next_eligible_at > now()) result.push('not_due');
     if (!dependenciesSatisfied(task.task_id)) result.push('dependency');
     if (gates(task.task_id).some(gate => gate.phase === 'start' && !approvedGate(task, gate))) result.push('start_gate');
@@ -646,6 +647,24 @@ export function createTaskService(db, options = {}) {
         return taskView(mutate(task, { state: 'waiting_review', fence: task.fence + 1, result_artifacts: toJson(artifacts) },
           'review_requested', id, { attemptId: attempt.attempt_id, artifactRefs: artifacts }));
       });
+    },
+    /** Apply the quarantine in the transaction that records the incident. */
+    applyTaskQuarantine({ actor, taskId, incidentId, signal, state, stillQuarantined }) {
+      if (!db.isTransaction) fail('STATE', 'Incident fencing requires a committed audit transaction');
+      const principal = actorId(actor);
+      const task = requireTask(taskId);
+      const details = { incidentId, signal, stillQuarantined };
+      if (state === 'quarantined' && ['leased', 'running', 'pausing'].includes(task.state)) {
+        expire(getAttempt(task.current_attempt_id), 'security_quarantine');
+        mutate(task, { state: 'unknown', fence: task.fence + 1, blocked_reason: 'security_quarantine' },
+          'security_incident_reported', principal, details);
+      } else {
+        event(task, state === 'quarantined' ? 'security_incident_reported' : 'security_incident_cleared', principal, details);
+        const current = !stillQuarantined && task.blocked_reason === 'security_quarantine' && task.state === 'unknown'
+          ? mutate(task, { blocked_reason: null }, 'quarantine_restriction_cleared', principal, details) : task;
+        refresh(current, principal);
+      }
+      refreshDependents(taskId, principal);
     },
     /** Apply the operating restriction in the transaction that records the mode change. */
     applyOperatingMode({ actor, mode }) {

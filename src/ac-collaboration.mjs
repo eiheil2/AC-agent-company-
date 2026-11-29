@@ -10,7 +10,8 @@ export class CollaborationError extends Error {
 const fail = (code, message) => { throw new CollaborationError(code, message); };
 const hidden = () => fail('UNAVAILABLE', 'Collaboration object is unavailable');
 const ttl = 30 * 86_400_000;
-const quarantine = new Set(['blocked', 'cross_agent_contamination', 'injection', 'malicious', 'prompt_injection', 'quarantined', 'restricted_security', 'security_sample', 'suspected_injection']);
+const quarantine = new Set(['blocked', 'cross_agent_contamination', 'injection', 'injection_suspected', 'malicious',
+  'prompt_injection', 'quarantined', 'restricted_security', 'security_sample', 'suspected_injection']);
 const json = JSON.stringify;
 const parse = JSON.parse;
 const hash = obj => createHash('sha256').update(json(obj)).digest('hex');

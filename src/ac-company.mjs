@@ -26,6 +26,7 @@ import { createDeletionImpactService } from './ac-deletion-impact.mjs';
 import { createConsolidationBridge } from './ac-consolidation.mjs';
 import { createMemoryProjectionService } from './ac-memory-projection.mjs';
 import { createActionReconciler } from './ac-action-reconciliation.mjs';
+import { createTaskQuarantine } from './ac-task-quarantine.mjs';
 
 /** Compose the AC services on one database owned by the trusted local host. */
 export function createCompanyControl(db, {
@@ -33,6 +34,7 @@ export function createCompanyControl(db, {
   verifyTaskEvidence,
   verifyActionEvidence,
   actionReconciliation,
+  verifySecurityIncident = () => false,
   verifySkillEvidence = () => false,
   verifyUsage = () => false,
   estimateActionBudget,
@@ -64,8 +66,20 @@ export function createCompanyControl(db, {
     authorize: request => authorize({ ...request, domain: 'operating_mode' }),
     onChange: request => tasks.applyOperatingMode(request),
   });
-  const allow = (domain, request) => operating.allows(domain, request) && authorize({ ...request, domain }) === true;
-  const allowNormalized = (domain, request) => operating.allows(domain, request) && authorizeNormalized({ ...request, domain }) === true;
+  let quarantine;
+  const taskScopedDomains = new Set(['memory', 'memory_consolidation', 'memory_projection', 'context_usage', 'context_selection',
+    'skills', 'presets', 'collaboration', 'releases', 'workspaces']);
+  function securityAllows(domain, request) {
+    if (!quarantine || !taskScopedDomains.has(domain)) return true;
+    const { actor, taskId, target, assignment } = request;
+    const taskIds = [actor?.task_id, taskId, assignment?.taskId, target?.task_id,
+      target?.sender?.task_id, target?.recipient?.task_id, target?.parent?.task_id, target?.child?.task_id];
+    return taskIds.filter(Boolean).every(id => !quarantine.isQuarantined(id));
+  }
+  const allow = (domain, request) => operating.allows(domain, request) && securityAllows(domain, request) &&
+    authorize({ ...request, domain }) === true;
+  const allowNormalized = (domain, request) => operating.allows(domain, request) && securityAllows(domain, request) &&
+    authorizeNormalized({ ...request, domain }) === true;
   const findProject = taskId => db.prepare('SELECT project_id FROM ac_task WHERE task_id=?').get(taskId)?.project_id;
   function requireActor(actor) {
     if (!actor?.principal_id || authenticateActor(actor) !== true) {
@@ -117,7 +131,7 @@ export function createCompanyControl(db, {
   function reconciledTail({ actor, operation, task, checkpoint, subsequentEvents }) {
     if (!subsequentEvents) return false;
     const local = new Set(['execution_checkpoint_saved', 'lease_renewed', 'pause_requested', 'task_paused', 'emergency_stopped',
-      'attempt_state_unknown', 'attempt_fenced_by_mode']);
+      'attempt_state_unknown', 'attempt_fenced_by_mode', 'security_incident_reported', 'security_incident_cleared', 'quarantine_restriction_cleared']);
     const controls = new Set(['action.intent_created', 'action.intent_policy_refreshed', 'action.approval_requested', 'action.approval_granted', 'action.approval_revoked']);
     const receipts = new Set(['action.dispatched', 'action.receipt_recorded', 'action.result_recorded', 'action.resolved']);
     const settled = new Set(['succeeded', 'preexecution_failed', 'resolved']);
@@ -186,6 +200,7 @@ export function createCompanyControl(db, {
     isGateCurrent: verifyTaskEvidence ? undefined : recheckGate,
     verifyRuntimePause,
     canDispatch: () => operating.allows('tasks', { action: 'lease' }),
+    isQuarantined: taskId => quarantine?.isQuarantined(taskId) === true,
     recoveryBlockers: taskId => actions.recoveryBlockers(taskId),
     captureExecutionLedger: taskId => actions.checkpointReferences(taskId),
     onLease({ attempt }) {
@@ -195,6 +210,12 @@ export function createCompanyControl(db, {
       return record.route.runtimeId === attempt.runtime_id &&
         (record.route.adapterVersion === undefined || record.route.adapterVersion === attempt.adapter_version);
     },
+  });
+  quarantine = createTaskQuarantine(db, {
+    clock,
+    authorize: request => allow('task_security', request),
+    verify: verifySecurityIncident,
+    onChange: request => tasks.applyTaskQuarantine(request),
   });
   const actions = createActionService(db, {
     clock,
@@ -420,7 +441,7 @@ export function createCompanyControl(db, {
     };
   }
   return Object.freeze({
-    tasks, actions, reconciliation, workspaces, usage, console, evidence, meetings, releases, runtimeProfiles, contextUsage, contextSelection,
+    tasks, actions, reconciliation, security: quarantine, workspaces, usage, console, evidence, meetings, releases, runtimeProfiles, contextUsage, contextSelection,
     providerDeletes, devices, runtime, memory, memoryConsolidation: consolidation,
     memoryProjections: withMemoryAuthority(projections), memoryDeletion: withMemoryAuthority(impact),
     agents, replicas, operating, decommission: teardown,
