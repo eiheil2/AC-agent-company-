@@ -12,6 +12,8 @@ import { assertWritableControlDatabase } from './ac-control-backup.mjs';
 import { createRuntimeProfileService } from './ac-runtime-profile.mjs';
 import { createContextUsageService } from './ac-context-usage.mjs';
 import { createProviderDeletionService } from './ac-provider-deletion.mjs';
+import { createMeetingService } from './ac-meetings.mjs';
+import { createContextSelectionService } from './ac-context-selection.mjs';
 
 /** Compose the AC services on one database owned by the trusted local host. */
 export function createCompanyControl(db, {
@@ -24,6 +26,8 @@ export function createCompanyControl(db, {
   inspectReference = () => false,
   verifyContextReference = () => false,
   verifyContextObservation = () => false,
+  verifyContextCheckpoint = () => false,
+  verifyMeetingReference = () => false,
   providerDeletion,
   verifyDelegation = () => false,
   verifyResult = () => false,
@@ -125,6 +129,11 @@ export function createCompanyControl(db, {
       return verifyResult(request) === true;
     },
   });
+  const meetings = createMeetingService(db, {
+    clock,
+    authorize: request => allow('meetings', request),
+    verifyReference: verifyMeetingReference,
+  });
   const runtimeProfiles = createRuntimeProfileService(db, {
     clock,
     authorize: request => allow('runtime_profiles', request),
@@ -168,6 +177,16 @@ export function createCompanyControl(db, {
       return verifyContextObservation(request) === true;
     },
   });
+  const contextSelection = createContextSelectionService(db, {
+    clock,
+    authorize(request) {
+      const { actor, projectId, taskId, attemptId } = request;
+      return findProject(taskId) === projectId && !!actor?.agentId && tasks.verifyLiveAttempt({
+        taskId, attemptId, agentId: actor.agentId, fence: actor.fence, requireRunning: true,
+      }) && allow('context_selection', request);
+    },
+    verifyCheckpoint: verifyContextCheckpoint,
+  });
   const providerDeletes = providerDeletion ? createProviderDeletionService(db, {
     ...providerDeletion,
     clock,
@@ -194,7 +213,7 @@ export function createCompanyControl(db, {
     };
   }
   return Object.freeze({
-    tasks, actions, workspaces, usage, console, evidence, runtimeProfiles, contextUsage, providerDeletes,
+    tasks, actions, workspaces, usage, console, evidence, meetings, runtimeProfiles, contextUsage, contextSelection, providerDeletes,
     skills: checked(skills), collaboration: checked(collaboration), presets: Object.freeze(presetOperations),
     bindContextVerifier(actor, { taskId, attemptId, fence }) {
       const identity = actor?.principal_id;

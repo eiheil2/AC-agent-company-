@@ -12,7 +12,7 @@ const fail = (code, message) => { throw new PolicyError(code, message); };
 const identifier = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
 const validId = value => typeof value === 'string' && identifier.test(value);
 const positive = value => Number.isSafeInteger(value) && value > 0;
-const domains = new Set(['tasks', 'actions', 'workspaces', 'skills', 'presets', 'collaboration', 'console', 'evidence', 'usage', 'runtime_profiles', 'context_usage']);
+const domains = new Set(['tasks', 'actions', 'workspaces', 'skills', 'presets', 'collaboration', 'console', 'evidence', 'usage', 'runtime_profiles', 'context_usage', 'context_selection', 'meetings']);
 const ownedTaskActions = new Set(['start', 'renew_lease', 'execution_checkpoint', 'context_execution', 'submit']);
 const ownedWorkspaceActions = new Set(['readFile', 'writeFiles', 'submitPatch']);
 const adminOnly = new Map([
@@ -240,6 +240,8 @@ export function createPolicyService(db, { clock = Date.now, verifyCapabilityCeil
     if (domain === 'presets' && action === 'getAgentInstance' && role !== 'admin') return false;
     const target = resolveTarget(request, actor);
     if (!target || !member(target.projectId, principalId)) return false;
+    if (domain === 'meetings' && request.participantId !== undefined &&
+        (!validId(request.participantId) || !principalFor(request.participantId) || !member(target.projectId, request.participantId))) return false;
     if (actor.task_id && taskFor(actor.task_id)?.project_id !== target.projectId) return false;
     if (domain === 'skills' && !member(target.projectId, request.owner_id)) return false;
     if (!hasGrant(target.projectId, principalId, domain, action, target.taskId)) return false;

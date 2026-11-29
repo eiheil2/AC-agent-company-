@@ -66,6 +66,10 @@ export function migrateTasks(db) {
     ) STRICT;
     INSERT OR IGNORE INTO ac_task_control VALUES(1,0);
   `);
+  if (!db.prepare('PRAGMA table_info(ac_task)').all().some(column => column.name === 'next_eligible_at')) {
+    db.exec('ALTER TABLE ac_task ADD COLUMN next_eligible_at INTEGER NOT NULL DEFAULT 0 CHECK(next_eligible_at>=0)');
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS ac_task_next_start ON ac_task(project_id,state,next_eligible_at,task_id)');
 }
 
 /** Trusted host only. Authorization callbacks must check current policy, not model-supplied claims. */
@@ -138,6 +142,7 @@ export function createTaskService(db, options = {}) {
   function blockers(task) {
     if (stopped()) return ['emergency_stop'];
     const result = [];
+    if (task.next_eligible_at > now()) result.push('not_due');
     if (!dependenciesSatisfied(task.task_id)) result.push('dependency');
     if (gates(task.task_id).some(gate => gate.phase === 'start' && gate.decision !== 'approved')) result.push('start_gate');
     if (authorize({ action: 'assignee_eligible', actor: null, task: taskView(task), agentId: task.assignee_agent_id }) !== true) result.push('assignee_policy');
@@ -262,6 +267,31 @@ export function createTaskService(db, options = {}) {
         db.prepare('INSERT INTO ac_task_dependency VALUES(?,?,?)').run(predecessorId, taskId, artifacts);
         return taskView(refresh(mutate(task, {}, 'dependency_added', id, { predecessorId, requiredArtifacts: parse(artifacts) }), id));
       });
+    },
+    schedule(actor, { taskId, expectedRevision, eligibleAt, reason }) {
+      return tx(() => {
+        const task = requireTask(taskId);
+        const id = who('set_schedule', actor, task);
+        version(task, expectedRevision);
+        if (!['draft', 'blocked', 'ready', 'paused', 'unknown'].includes(task.state)) fail('STATE', 'Task schedule cannot be changed in this state');
+        if (!Number.isSafeInteger(eligibleAt) || eligibleAt < 0) fail('INVALID', 'Invalid schedule timestamp');
+        const why = text(reason, 'schedule reason', 512);
+        if (task.next_eligible_at === eligibleAt) return taskView(task);
+        return taskView(refresh(mutate(task, { next_eligible_at: eligibleAt }, 'task_scheduled', id, { eligibleAt, reason: why }), id));
+      });
+    },
+    scanDue(actor, { projectId, limit = 20, offset = 0 }) {
+      objectId(projectId, 'project ID');
+      if (!positive(limit) || limit > 100 || !Number.isSafeInteger(offset) || offset < 0) fail('INVALID', 'Invalid scheduler page');
+      who('scan_due', actor, null, { projectId });
+      if (stopped()) return { tasks: [], nextOffset: null };
+      const candidates = db.prepare(`SELECT * FROM ac_task WHERE project_id=? AND next_eligible_at<=?
+        AND state IN ('draft','blocked','ready') ORDER BY next_eligible_at,task_id LIMIT ? OFFSET ?`)
+        .all(projectId, now(), limit + 1, offset);
+      const tasks = candidates.slice(0, limit)
+        .filter(task => authorize({ action: 'schedule', actor, task: taskView(task) }) === true && blockers(task).length === 0)
+        .map(task => ({ taskId: task.task_id, revision: task.revision, state: task.state, nextEligibleAt: task.next_eligible_at }));
+      return { tasks, nextOffset: candidates.length > limit ? offset + limit : null };
     },
     refreshReadiness(actor, { taskId, expectedRevision }) {
       return tx(() => {

@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { createManagedCompany } from '../src/ac-company.mjs';
 import { sha256EvidenceValue } from '../src/ac-evidence.mjs';
+import { createTaskScheduler } from '../src/ac-scheduler.mjs';
 
 // This project-specific pilot runs a fixed local test suite and stores evidence in a new directory.
 // Roles below identify steps inside the pilot process. They are not authenticated DSH identities.
@@ -33,7 +34,7 @@ try {
   function grant(principalId, domain, actions) {
     for (const action of actions) policy.setGrant(controller, { projectId, principalId, domain, action, allow: true, reason });
   }
-  grant(controllerId, 'tasks', ['create', 'schedule', 'read', 'lease', 'attempt_config', 'events']);
+  grant(controllerId, 'tasks', ['create', 'schedule', 'read', 'lease', 'attempt_config', 'events', 'scan_due', 'set_schedule']);
   grant(controllerId, 'evidence', ['record']);
   grant(controllerId, 'console', ['listTasks', 'readTask', 'readActions']);
   grant(workerId, 'tasks', ['start', 'submit']);
@@ -54,8 +55,10 @@ try {
   control.tasks.createTask(controller, { taskId, projectId, assigneeAgentId: workerId,
     objective: 'Run the memory plugin regression suite for AC', acceptanceRef: 'tap-all-pass-v1', configVersion: 1,
     capabilityCeilingRef: 'fixed-local-test-command', memoryMode: 'isolated' });
-  control.tasks.refreshReadiness(controller, latest());
-  const { attempt } = control.tasks.lease(controller, { ...latest(), presetId, roleId, runtimeId: 'local-node', adapterVersion: '1', leaseMs: 180_000 });
+  const { leased } = createTaskScheduler(control.tasks, { resolveRoute: () => ({ presetId, roleId,
+    runtimeId: 'local-node', adapterVersion: '1', leaseMs: 180_000 }) }).tick(controller, { projectId });
+  assert.equal(leased.length, 1);
+  const { attempt } = leased[0];
   const binding = { taskId, attemptId: attempt.attempt_id, fence: attempt.fence };
   const worker = policy.bindActor(workerId, binding);
   control.tasks.start(worker, { ...latest(), ...binding });

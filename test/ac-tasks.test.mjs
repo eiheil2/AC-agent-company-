@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { createTaskService } from '../src/ac-tasks.mjs';
+import { createTaskScheduler } from '../src/ac-scheduler.mjs';
 
 const admin = { principal_id: 'controller', project: 'demo' };
 const agent = { principal_id: 'worker-a', project: 'demo' };
@@ -122,4 +123,23 @@ test('default authorization and evidence callbacks deny and an external event ne
   const service = createTaskService(db);
   assert.throws(() => service.createTask(admin, input()), { code: 'DENIED' });
   assert.throws(() => service.appendExternalEvent({ taskId: 'task1' }), { code: 'STATE' });
+});
+
+test('persisted due time survives restart and a scheduler leases only the eligible revision', t => {
+  let { service, state, reopen } = fixture(t);
+  const task = service.createTask(admin, input());
+  const scheduled = service.schedule(admin, { ...withRevision(task), eligibleAt: 145, reason: 'Wait for project window' });
+  assert.equal(scheduled.state, 'blocked');
+  assert.equal(scheduled.next_eligible_at, 145);
+  assert.deepEqual(read(service).scheduling_blockers, ['not_due']);
+  service = reopen();
+  const scheduler = createTaskScheduler(service, { resolveRoute: () => ({ runtimeId: 'local', adapterVersion: '1' }) });
+  state.now = 144;
+  assert.equal(scheduler.tick(admin, { projectId: 'demo' }).leased.length, 0);
+  state.now = 145;
+  const result = scheduler.tick(admin, { projectId: 'demo' });
+  assert.equal(result.leased.length, 1);
+  assert.equal(result.leased[0].task.state, 'leased');
+  assert.equal(result.leased[0].attempt.started_at, null);
+  assert.equal(scheduler.tick(admin, { projectId: 'demo' }).leased.length, 0);
 });
