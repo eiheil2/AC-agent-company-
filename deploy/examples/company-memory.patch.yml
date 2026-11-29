@@ -1,0 +1,14 @@
+# Opt-in profile overlay for AC-managed tasks. Apply in a dedicated profile.
+- insert:
+    - id: ac-company-memory
+      name: '@local/ac-memory/company-memory-plugin'
+      config:
+        controlDirectory: /absolute/private/ac-control
+        memoryDirectory: /absolute/private/ac-memory
+        bindings: []
+        # Add an exact Session, principal and Attempt issued by the AC Host.
+        # - sessionId: replace-with-dsh-session-id
+        #   principalId: local-worker
+        #   taskId: replace-with-ac-task-id
+        #   attemptId: replace-with-ac-attempt-id
+        #   fence: 1

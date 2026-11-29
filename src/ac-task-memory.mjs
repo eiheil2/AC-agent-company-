@@ -19,6 +19,15 @@ export function createTaskMemoryBridge(controlDb, { tasks, store, authorize = ()
     const operation = category && Object.hasOwn(category, action) ? category[action] : undefined;
     if (!operation || typeof store[operation.method] !== 'function') reject('UNSUPPORTED_ACTION', 'Memory operation is unavailable');
     const data = checkedPayload(payload, operation.fields, { mutating: operation.mutating });
+    if (['recall', 'search'].includes(action) && (data.limit ?? 20) > 50) reject('INVALID_ARGUMENT', 'Search limit must not exceed 50');
+    const isSubmittedContent = (family === 'memory' && ['remember', 'update'].includes(action)) ||
+      (family === 'archive' && action === 'append') || (family === 'artifact' && action === 'put');
+    if (isSubmittedContent) {
+      if (data.taint !== undefined && (!Array.isArray(data.taint) || data.taint.some(label => typeof label !== 'string'))) {
+        reject('INVALID_ARGUMENT', 'taint must be an array of labels');
+      }
+      data.taint = [...new Set([...(data.taint ?? []), 'untrusted:agent-submitted'])];
+    }
     if (controlDb.isTransaction || store.db.isTransaction) reject('STATE', 'Memory bridge needs a committed policy baseline');
     controlDb.exec('BEGIN IMMEDIATE');
     try {

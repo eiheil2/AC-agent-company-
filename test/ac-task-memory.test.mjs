@@ -66,7 +66,10 @@ test('AC memory bridge applies both authorities and denies stale leases, mode dr
   const normal = call('normal', 'remember', write);
   assert.equal(normal.result.state, 'candidate');
   assert.equal(normal.content_is_untrusted_data, true);
+  const persisted = memoryStore.db.prepare('SELECT taint FROM memory_revision WHERE memory_id=? AND revision_no=1').get(normal.result.memory_id);
+  assert.ok(JSON.parse(persisted.taint).includes('untrusted:agent-submitted'));
   assert.equal(call('normal', 'remember', write).result.memory_id, normal.result.memory_id);
+  assert.throws(() => call('normal', 'recall', { query: 'Project test memory', limit: 51 }), { code: 'INVALID_ARGUMENT' });
   assert.equal(call('read_only', 'recall', { query: 'Project test memory' }).result.results.length, 0);
   assert.throws(() => call('read_only', 'remember', write), { code: 'DENIED' });
   assert.throws(() => call('no_memory', 'recall', { query: 'Project test memory' }), { code: 'DENIED' });

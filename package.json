@@ -12,15 +12,16 @@
     "./portability": "./src/portability.mjs",
     "./governance": "./src/governance.mjs",
     "./company": "./src/ac-company.mjs",
+    "./company-memory-plugin": "./plugin/company-memory.mjs",
     "./fts-normalize": "./src/fts-normalize.mjs",
     "./locale/*.json": "./plugin/locale/*.json",
     "./icon": "./plugin/icon.svg"
   },
-  "files": ["src", "plugin", "cli.mjs", "company-cli.mjs", "README.md", "docs"],
+  "files": ["src", "plugin", "cli.mjs", "company-cli.mjs", "README.md", "docs", "scripts", "deploy/examples"],
   "bin": { "ac-memory": "./cli.mjs", "ac-company": "./company-cli.mjs" },
   "scripts": {
     "test": "node --test test/*.test.mjs",
-    "check": "node --check src/core.mjs && node --check src/context-dispatch.mjs && node --check src/operations.mjs && node --check src/portability.mjs && node --check src/governance.mjs && node --check src/migrations-v43.mjs && node --check src/fts-normalize.mjs && node --check src/write-coordinator.mjs && node --check plugin/index.mjs && node --check cli.mjs",
+    "check": "node scripts/check-syntax.mjs",
     "bench": "node --test test/bench.test.mjs"
   },
   "dsh": { "bundle": { "patch": "./plugin/cordis.patch.yml" } },

@@ -110,11 +110,18 @@ export function createCompanyControl(db, {
   const agents = agentProfiles ? createAgentProfileService(db, { ...agentProfiles, clock,
     authorize: request => allow('agent_profiles', request),
   }) : null;
+  function eligibleForTask(request) {
+    if (request.action !== 'assignee_eligible') return true;
+    const projectId = request.task.project_id;
+    if (agents) return agents.isEligible({ projectId, agentId: request.agentId, configVersion: request.task.config_version });
+    const lifecycleExists = db.prepare("SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='ac_agent_profile'").get();
+    if (!lifecycleExists) return true;
+    // A second process without the lifecycle attestors must not reopen an enrolled project's work.
+    return !db.prepare('SELECT 1 FROM ac_agent_profile WHERE project_id=? LIMIT 1').get(projectId);
+  }
   const tasks = createTaskService(db, {
     clock,
-    authorize: request => allow('tasks', request) && (request.action !== 'assignee_eligible' || !agents || agents.isEligible({
-      projectId: request.task.project_id, agentId: request.agentId, configVersion: request.task.config_version,
-    })),
+    authorize: request => allow('tasks', request) && eligibleForTask(request),
     verifyEvidence: verifyTaskEvidence ?? verifyTaskRecord,
     isGateCurrent: verifyTaskEvidence ? undefined : recheckGate,
     verifyRuntimePause,
