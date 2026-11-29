@@ -1,6 +1,6 @@
-# AC memory
+# AC Agent Company · DSH 记忆系统
 
-按照《多 Agent 记忆系统设计稿 v4.3》实现的本地记忆系统，使用 Node.js 内置 SQLite，提供核心 API、本地管理 CLI 和 DeepSeek Harness 插件。实施范围见 [接入与验收](docs/dsh-model-bridges.md)，OpenCode 与 AGY 配置见 [DSH 模型路由](docs/dsh-model-bridges.md)。
+按照《多 Agent 记忆系统设计稿 v4.3》实现的本地记忆系统，使用 Node.js 内置 SQLite，提供核心 API、本地管理 CLI 和 DeepSeek Harness 插件。OpenCode 与 AGY 的配置及验收方法见 [DSH 模型路由](docs/dsh-model-bridges.md)。
 
 ## 目录
 
