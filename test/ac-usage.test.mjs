@@ -7,6 +7,24 @@ const operator = { principal_id: 'collector', projectId: 'demo' };
 const scope = { projectId: 'demo', rootTaskId: 'acceptance' };
 const budget = { ...scope, expectedRevision: 0, currency: 'USD', softMicros: 70, hardMicros: 100 };
 
+test('pending reservations block overcommit until a verified measurement settles the exact invocation', t => {
+  const { database, service } = fixture(t, { verifyReservation: ({ reservation }) => reservation.attemptId === 'attempt-1' });
+  const reserve = (reservationId, invocationId, estimatedMicros) => service.reserveBudget(operator, {
+    ...scope, reservationId, taskId: 'acceptance', attemptId: 'attempt-1', invocationId,
+    category: 'model', currency: 'USD', estimatedMicros,
+  });
+  service.setBudget(operator, budget);
+  reserve('reservation-1', 'run-first', 80);
+  assert.equal(service.checkBudget(operator, scope).reservedMicros, '80');
+  assert.throws(() => reserve('reservation-2', 'run-second', 20), { code: 'BUDGET_BLOCKED' });
+  assert.equal(database.prepare('SELECT COUNT(*) AS n FROM ac_usage_reservation').get().n, 1);
+  service.recordUsage(operator, observation('estimated', { invocationId: 'run-first', source: 'estimate' }));
+  assert.equal(service.checkBudget(operator, scope).reservedMicros, '80');
+  service.recordUsage(operator, observation('measured', { invocationId: 'run-first', supersedesUsageId: 'estimated' }));
+  assert.equal(service.checkBudget(operator, scope).reservedMicros, '0');
+  reserve('reservation-2', 'run-second', 20);
+});
+
 const observation = (usageId, attributes = {}) => ({
   ...scope, usageId, taskId: 'acceptance', attemptId: 'attempt-1', invocationId: `run-${usageId}`,
   category: 'model', source: 'official_usage', cost: { currency: 'USD', micros: 15 },

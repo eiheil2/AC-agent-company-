@@ -128,6 +128,17 @@ export function migrateUsage(db) {
       hard_micros INTEGER NOT NULL CHECK (hard_micros >= 0 AND (soft_micros IS NULL OR soft_micros <= hard_micros)),
       recorded_by TEXT NOT NULL, recorded_at INTEGER NOT NULL, PRIMARY KEY(project_id, root_task_id, revision)
     ) STRICT;
+    CREATE TABLE IF NOT EXISTS ac_usage_reservation (
+      reservation_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, root_task_id TEXT NOT NULL, task_id TEXT NOT NULL,
+      attempt_id TEXT NOT NULL, invocation_id TEXT NOT NULL, category TEXT NOT NULL,
+      currency TEXT NOT NULL, estimated_micros INTEGER NOT NULL CHECK(estimated_micros>=0), recorded_at INTEGER NOT NULL,
+      UNIQUE(project_id,task_id,attempt_id,invocation_id,category)
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS ac_usage_reservation_root ON ac_usage_reservation(project_id,root_task_id);
+    CREATE TRIGGER IF NOT EXISTS ac_usage_reservation_immutable_update BEFORE UPDATE ON ac_usage_reservation
+      BEGIN SELECT RAISE(ABORT, 'budget reservation is immutable'); END;
+    CREATE TRIGGER IF NOT EXISTS ac_usage_reservation_immutable_delete BEFORE DELETE ON ac_usage_reservation
+      BEGIN SELECT RAISE(ABORT, 'budget reservation is immutable'); END;
     CREATE TRIGGER IF NOT EXISTS ac_usage_record_immutable_update BEFORE UPDATE ON ac_usage_record
       BEGIN SELECT RAISE(ABORT, 'usage record is immutable'); END;
     CREATE TRIGGER IF NOT EXISTS ac_usage_record_immutable_delete BEFORE DELETE ON ac_usage_record
@@ -195,8 +206,8 @@ function allow(hook, detail, code, message) {
 }
 
 /** Actor, project, task ancestry, attempt and invocation are resolved by the trusted host. */
-export function createUsageService(db, { authorize = () => false, verifyUsage = () => false, clock = Date.now } = {}) {
-  if ([authorize, verifyUsage, clock].some(hook => typeof hook !== 'function')) fail('INVALID', 'Usage service hooks must be functions');
+export function createUsageService(db, { authorize = () => false, verifyUsage = () => false, verifyReservation = () => false, clock = Date.now } = {}) {
+  if ([authorize, verifyUsage, verifyReservation, clock].some(hook => typeof hook !== 'function')) fail('INVALID', 'Usage service hooks must be functions');
   migrateUsage(db);
   const permit = (operation, actor, scope) => allow(authorize, { operation, actor, ...scope }, 'DENIED', 'Usage operation is not authorized');
   const latestBudget = db.prepare('SELECT * FROM ac_usage_budget WHERE project_id=? AND root_task_id=? ORDER BY revision DESC LIMIT 1');
@@ -208,6 +219,38 @@ export function createUsageService(db, { authorize = () => false, verifyUsage = 
     attempt_id, invocation_id, category, component, source, currency, cost_micros, metrics, evidence_ref,
     supersedes_id, fingerprint, recorded_by, recorded_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
   const timestamp = () => amount(clock(), 'clock');
+  const reservationById = db.prepare('SELECT * FROM ac_usage_reservation WHERE reservation_id=?');
+  const openReservations = db.prepare(`SELECT r.currency,r.estimated_micros FROM ac_usage_reservation r
+    WHERE r.project_id=? AND r.root_task_id=? AND NOT EXISTS (
+      SELECT 1 FROM ac_usage_record u WHERE u.project_id=r.project_id AND u.root_task_id=r.root_task_id
+      AND u.task_id=r.task_id AND u.attempt_id=r.attempt_id AND u.invocation_id=r.invocation_id
+      AND u.category=r.category AND u.component='primary' AND u.source IN ('official_usage','supplier_bill','local_meter')
+      AND NOT EXISTS (SELECT 1 FROM ac_usage_record newer WHERE newer.project_id=u.project_id AND newer.supersedes_id=u.usage_id))`);
+  function assess(projectId, rootTaskId, planned) {
+    const budget = budgetView(latestBudget.get(projectId, rootTaskId));
+    if (!budget) return { status: 'not_configured', allowed: false, budget: null };
+    let known = 0n;
+    let reserved = 0n;
+    let unknownCostRecords = 0;
+    const otherCurrencies = new Set();
+    for (const row of currentRows(db, projectId, rootTaskId)) {
+      if (row.currency === null) unknownCostRecords++;
+      else if (row.currency === budget.currency) known += BigInt(row.cost_micros);
+      else if (row.cost_micros > 0) otherCurrencies.add(row.currency);
+    }
+    for (const row of openReservations.iterate(projectId, rootTaskId)) {
+      if (row.currency === budget.currency) reserved += BigInt(row.estimated_micros);
+      else if (row.estimated_micros > 0) otherCurrencies.add(row.currency);
+    }
+    const projected = planned === null ? null : known + reserved + BigInt(planned);
+    let status = 'within_budget';
+    if (known + reserved >= BigInt(budget.hardMicros) || (projected !== null && projected >= BigInt(budget.hardMicros))) status = 'hard_stop';
+    else if (planned === null || unknownCostRecords > 0 || otherCurrencies.size > 0) status = 'cost_unknown';
+    else if (budget.softMicros !== null && projected >= BigInt(budget.softMicros)) status = 'soft_warning';
+    return { status, allowed: status === 'within_budget' || status === 'soft_warning', budget,
+      knownMicros: known.toString(), reservedMicros: reserved.toString(), projectedKnownMicros: projected?.toString() ?? null,
+      unknownCostRecords, unconvertedCurrencies: [...otherCurrencies].sort() };
+  }
 
   return Object.freeze({
     recordUsage(actor, input) {
@@ -292,27 +335,27 @@ export function createUsageService(db, { authorize = () => false, verifyUsage = 
       const planned = scope.plannedMicros === null ? null : amount(scope.plannedMicros ?? 0, 'planned cost');
       return transact(db, () => {
         permit('checkBudget', actor, { projectId, rootTaskId, plannedMicros: planned });
-        const budget = budgetView(latestBudget.get(projectId, rootTaskId));
-        if (!budget) return { status: 'not_configured', allowed: false, budget: null };
-        let known = 0n;
-        let unknownCostRecords = 0;
-        const otherCurrencies = new Set();
-        for (const row of currentRows(db, projectId, rootTaskId)) {
-          if (row.currency === null) unknownCostRecords++;
-          else if (row.currency === budget.currency) known += BigInt(row.cost_micros);
-          else if (row.cost_micros > 0) otherCurrencies.add(row.currency);
-        }
-        const projected = planned === null ? null : known + BigInt(planned);
-        let status = 'within_budget';
-        if (known >= BigInt(budget.hardMicros) || (projected !== null && projected >= BigInt(budget.hardMicros))) status = 'hard_stop';
-        else if (planned === null || unknownCostRecords > 0 || otherCurrencies.size > 0) status = 'cost_unknown';
-        else if (budget.softMicros !== null && projected >= BigInt(budget.softMicros)) status = 'soft_warning';
-        return {
-          status, allowed: status === 'within_budget' || status === 'soft_warning', budget,
-          knownMicros: known.toString(), projectedKnownMicros: projected?.toString() ?? null, unknownCostRecords,
-          unconvertedCurrencies: [...otherCurrencies].sort(),
-        };
+        return assess(projectId, rootTaskId, planned);
       }, false);
+    },
+
+    reserveBudget(actor, input) {
+      const spec = selection(input, ['reservationId', 'taskId', 'attemptId', 'invocationId', 'category', 'currency', 'estimatedMicros']);
+      for (const field of ['reservationId', 'taskId', 'attemptId', 'invocationId']) identifier(spec[field], field);
+      currency(spec.currency);
+      amount(spec.estimatedMicros, 'estimated cost');
+      if (!USAGE_CATEGORIES.includes(spec.category)) fail('INVALID', 'Invalid reservation category');
+      const { projectId, rootTaskId, reservationId, taskId, attemptId, invocationId, category, currency: unit, estimatedMicros } = spec;
+      return transact(db, () => {
+        permit('reserveBudget', actor, { projectId, rootTaskId, reservation: spec });
+        allow(verifyReservation, { actor, reservation: spec }, 'USAGE_UNVERIFIED', 'Reservation attribution is unverified');
+        if (reservationById.get(reservationId)) fail('CONFLICT', 'Reservation identity is already used');
+        const decision = assess(projectId, rootTaskId, estimatedMicros);
+        if (!decision.allowed || decision.budget.currency !== unit) fail('BUDGET_BLOCKED', 'Outstanding or expected costs exceed available budget');
+        db.prepare('INSERT INTO ac_usage_reservation VALUES(?,?,?,?,?,?,?,?,?,?)')
+          .run(reservationId, projectId, rootTaskId, taskId, attemptId, invocationId, category, unit, estimatedMicros, timestamp());
+        return { ...decision, reservationId };
+      }, true);
     },
   });
 }

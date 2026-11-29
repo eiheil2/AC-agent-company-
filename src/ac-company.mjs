@@ -18,6 +18,7 @@ import { createRuntimeInvocationService } from './ac-runtime-invocation.mjs';
 import { createDeviceAuth } from './ac-device-auth.mjs';
 import { createReleaseService } from './ac-releases.mjs';
 import { createTaskMemoryBridge } from './ac-task-memory.mjs';
+import { createAgentProfileService } from './ac-agent-profiles.mjs';
 
 /** Compose the AC services on one database owned by the trusted local host. */
 export function createCompanyControl(db, {
@@ -26,6 +27,7 @@ export function createCompanyControl(db, {
   verifyActionEvidence,
   verifySkillEvidence = () => false,
   verifyUsage = () => false,
+  estimateActionBudget,
   verifyRuntimeEvidence = () => false,
   verifyRuntimePause = () => false,
   inspectReference = () => false,
@@ -37,6 +39,7 @@ export function createCompanyControl(db, {
   providerDeletion,
   deviceAuth,
   runtimeInvocation,
+  agentProfiles,
   memoryStore,
   verifyDelegation = () => false,
   verifyResult = () => false,
@@ -83,9 +86,14 @@ export function createCompanyControl(db, {
         attempt.config_version === binding.version && attempt.role_id === binding.roleId;
     },
   });
+  const agents = agentProfiles ? createAgentProfileService(db, { ...agentProfiles, clock,
+    authorize: request => allow('agent_profiles', request),
+  }) : null;
   const tasks = createTaskService(db, {
     clock,
-    authorize: request => allow('tasks', request),
+    authorize: request => allow('tasks', request) && (request.action !== 'assignee_eligible' || !agents || agents.isEligible({
+      projectId: request.task.project_id, agentId: request.agentId, configVersion: request.task.config_version,
+    })),
     verifyEvidence: verifyTaskEvidence ?? verifyTaskRecord,
     verifyRuntimePause,
     recoveryBlockers: taskId => actions.recoveryBlockers(taskId),
@@ -104,7 +112,17 @@ export function createCompanyControl(db, {
       if (findProject(intent.taskId) !== intent.projectId) return false;
       if (operation === 'dispatch' && (!actor?.agentId || !tasks.verifyLiveAttempt({ taskId: intent.taskId,
         attemptId: dispatch.attemptId, agentId: actor.agentId, fence: dispatch.fence, requireRunning: true }))) return false;
-      return allow('actions', request);
+      if (!allow('actions', request)) return false;
+      if (operation === 'dispatch' && estimateActionBudget) {
+        const estimate = estimateActionBudget(request);
+        if (estimate !== null) {
+          if (!estimate || typeof estimate.then === 'function') return false;
+          usage.reserveBudget(actor, { rootTaskId: estimate.rootTaskId, category: estimate.category, currency: estimate.currency,
+            estimatedMicros: estimate.estimatedMicros, reservationId: dispatch.dispatchId, projectId: intent.projectId,
+            taskId: intent.taskId, attemptId: dispatch.attemptId, invocationId: dispatch.invocationId });
+        }
+      }
+      return true;
     },
     verifyEvidence: verifyActionEvidence ?? (({ actor, intent, dispatch, observation }) => evidence.reattest(actor, {
       evidenceRef: observation.evidenceRef,
@@ -163,18 +181,20 @@ export function createCompanyControl(db, {
     inspectScheduling: ({ actor, taskId }) => tasks.getTask(actor, { taskId }).scheduling_blockers,
     inspectContextUsage: ({ actor, projectId, taskId }) => contextUsage.summary(actor, { projectId, taskId }),
   });
+  function usageBelongsToRoot({ taskId, projectId, rootTaskId, attemptId }) {
+    return !!db.prepare(`WITH RECURSIVE lineage(id, parent) AS (
+      SELECT task_id,parent_task_id FROM ac_task WHERE task_id=? AND project_id=?
+      UNION SELECT t.task_id,t.parent_task_id FROM ac_task t JOIN lineage l ON l.parent=t.task_id WHERE t.project_id=?
+    ) SELECT 1 FROM lineage JOIN ac_task_attempt a ON a.task_id=? AND a.attempt_id=? WHERE lineage.id=?`)
+      .get(taskId, projectId, projectId, taskId, attemptId, rootTaskId);
+  }
   const usage = createUsageService(db, {
     clock,
-    authorize: request => allow('usage', { ...request, action: request.operation, taskId: request.usage?.taskId ?? request.rootTaskId }),
-    verifyUsage(request) {
-      const { taskId, projectId, rootTaskId, attemptId } = request.usage;
-      const match = db.prepare(`WITH RECURSIVE lineage(id, parent) AS (
-        SELECT task_id,parent_task_id FROM ac_task WHERE task_id=? AND project_id=?
-        UNION SELECT t.task_id,t.parent_task_id FROM ac_task t JOIN lineage l ON l.parent=t.task_id WHERE t.project_id=?
-      ) SELECT 1 FROM lineage JOIN ac_task_attempt a ON a.task_id=? AND a.attempt_id=? WHERE lineage.id=?`)
-        .get(taskId, projectId, projectId, taskId, attemptId, rootTaskId);
-      return !!match && verifyUsage(request) === true;
-    },
+    authorize: request => allow('usage', { ...request, action: request.operation, taskId: request.usage?.taskId ?? request.reservation?.taskId ?? request.rootTaskId }),
+    verifyUsage: request => usageBelongsToRoot(request.usage) && verifyUsage(request) === true,
+    verifyReservation: ({ actor, reservation }) => !!actor?.agentId && usageBelongsToRoot(reservation) &&
+      tasks.verifyLiveAttempt({ taskId: reservation.taskId, attemptId: reservation.attemptId,
+        agentId: actor.agentId, fence: actor.fence, requireRunning: true }),
   });
   const contextUsage = createContextUsageService(db, {
     clock,
@@ -250,7 +270,7 @@ export function createCompanyControl(db, {
     };
   }
   return Object.freeze({
-    tasks, actions, workspaces, usage, console, evidence, meetings, releases, runtimeProfiles, contextUsage, contextSelection, providerDeletes, devices, runtime, memory,
+    tasks, actions, workspaces, usage, console, evidence, meetings, releases, runtimeProfiles, contextUsage, contextSelection, providerDeletes, devices, runtime, memory, agents,
     skills: checked(skills), collaboration: checked(collaboration, ({ principal_id, task_id }) => ({ principal_id, task_id })),
     presets: Object.freeze(presetOperations),
     bindContextVerifier(actor, { taskId, attemptId, fence }) {
