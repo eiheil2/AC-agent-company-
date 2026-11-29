@@ -33,6 +33,18 @@ node docs/ac-workspace-pilot.mjs
 
 模型现场抽检使用相同的短审查目的。OpenCode 的 `opencode/deepseek-v4.1-flash-free`、`agentrouter/gpt-6.2-astra`、`agentrouter/gpt-6.2-sol`、`xingchi/gpt-6.1-sol` 各有成功响应。AGY 也成功完成一次只读审查。`agentrouter/gpt-6.2-sol` 后续透过 AC 动作账本完成一次独立文本试用，保存派发与回执，报告费用为 0。官方免费路由随后的隔离调用触及供应商额度，上游提供了重试时间。[模型试用](ac-runtime-pilot.mjs)
 
+## 本地管理入口
+
+在已有父目录下创建新的项目控制库。下面三个命令使用受信任的本地操作系统账户。选择当前机器的实际目录。
+
+```sh
+node company-cli.mjs init --directory /absolute/ac-control --project agent-company --as operator --worker local-worker --reason '初始化 AC 项目'
+node company-cli.mjs create-task --directory /absolute/ac-control --project agent-company --as operator --task regression --worker local-worker --objective '运行回归' --acceptance '测试全部通过'
+node company-cli.mjs status --directory /absolute/ac-control --project agent-company --as operator --task regression
+```
+
+任务调度和取消接受精确修订号。使用 `node company-cli.mjs --help` 查看参数。插件通过宿主绑定使用独立的记忆权限。此 CLI 使用项目控制库。
+
 ## 交付状态
 
 当前是 P0 开发里程碑。E03、E04、E06–E09、E14–E15、E18 的部分核心断言已有真实 SQLite 集成或独立进程故障测试。其余端到端场景按规范逐项验收。
