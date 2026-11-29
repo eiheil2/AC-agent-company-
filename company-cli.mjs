@@ -5,6 +5,7 @@ import { parseArgs } from 'node:util';
 import { DatabaseSync } from 'node:sqlite';
 import { createConsoleService } from './src/ac-console.mjs';
 import { createLocalConsoleServer } from './src/ac-console-web.mjs';
+import { createContextUsageService } from './src/ac-context-usage.mjs';
 import { once } from 'node:events';
 import { createPolicyService } from './src/ac-policy.mjs';
 import { CONTROL_RESTORE_MARKER, assertWritableControlDatabase } from './src/ac-control-backup.mjs';
@@ -50,7 +51,10 @@ try {
       // The private local OS account is the CLI authority. Actor names are never accepted from a model.
       assertWritableControlDatabase(db);
       const policy = createPolicyService(db, { migrate: false });
-      const view = createConsoleService(db, { authorize: request => policy.authorize({ ...request, domain: 'console' }) });
+      const usage = createContextUsageService(db, { migrate: false, authorize: request => policy.authorize({ ...request, domain: 'context_usage' }) });
+      const view = createConsoleService(db, { authorize: request => policy.authorize({ ...request, domain: 'console' }),
+        inspectContextUsage: ({ actor: principal, ...scope }) => usage.summary(principal, scope),
+      });
       const actor = policy.bindActor(values.as);
       const input = { projectId: values.project };
       if (positionals[0] === 'web') {

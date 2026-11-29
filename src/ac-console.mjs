@@ -130,9 +130,10 @@ function cursorCodec() {
  * reads include the project ID for policy evaluation. Ledger status requires `readActions`.
  * inspectScheduling may read the orchestrator's current scheduling_blockers in the snapshot.
  */
-export function createConsoleService(db, { authorize = () => false, inspectScheduling, clock = Date.now } = {}) {
+export function createConsoleService(db, { authorize = () => false, inspectScheduling, inspectContextUsage, clock = Date.now } = {}) {
   if (typeof authorize !== 'function' || typeof clock !== 'function' ||
-      (inspectScheduling !== undefined && typeof inspectScheduling !== 'function')) fail('INVALID', 'Invalid console hooks');
+      (inspectScheduling !== undefined && typeof inspectScheduling !== 'function') ||
+      (inspectContextUsage !== undefined && typeof inspectContextUsage !== 'function')) fail('INVALID', 'Invalid console hooks');
   const cursor = cursorCodec();
   const get = (sql, ...args) => db.prepare(sql).get(...args);
   const all = (sql, ...args) => db.prepare(sql).all(...args);
@@ -155,6 +156,23 @@ export function createConsoleService(db, { authorize = () => false, inspectSched
       return { status: 'observed', blockers: [...new Set(blockers)] };
     } catch {
       return unknown;
+    }
+  }
+
+  function contextObservation(actor, projectId, taskId) {
+    if (!inspectContextUsage) return unmeasured().actual_memory_usage;
+    try {
+      const observation = inspectContextUsage({ actor, projectId, taskId });
+      if (types.isPromise(observation)) Promise.prototype.catch.call(observation, () => {});
+      if (!observation || observation.status !== 'observed' || !Number.isSafeInteger(observation.watermark) || observation.watermark < 1) {
+        return unmeasured().actual_memory_usage;
+      }
+      const phases = ['retrieved', 'prepared', 'handed_to_transport', 'provider_confirmed'];
+      const counts = Object.fromEntries(phases.map(phase => [phase, observation.invocation_counts?.[phase]]));
+      if (Object.values(counts).some(count => !Number.isSafeInteger(count) || count < 0)) return unmeasured().actual_memory_usage;
+      return { status: 'observed', watermark: observation.watermark, invocation_counts: counts };
+    } catch {
+      return unmeasured().actual_memory_usage;
     }
   }
 
@@ -263,6 +281,7 @@ export function createConsoleService(db, { authorize = () => false, inspectSched
           pending_actions: actionsView,
           execution_checkpoint: checkpoint ? { ...checkpoint, durability: 'persisted_locally', current_verification: 'unknown' } : null,
           ...unmeasured(),
+          actual_memory_usage: contextObservation(actor, projectId, taskId),
         };
       });
     },

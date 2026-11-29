@@ -10,6 +10,8 @@ import { createEvidenceService, sha256ActionObservation, sha256EvidenceValue } f
 import { createPolicyService } from './ac-policy.mjs';
 import { assertWritableControlDatabase } from './ac-control-backup.mjs';
 import { createRuntimeProfileService } from './ac-runtime-profile.mjs';
+import { createContextUsageService } from './ac-context-usage.mjs';
+import { createProviderDeletionService } from './ac-provider-deletion.mjs';
 
 /** Compose the AC services on one database owned by the trusted local host. */
 export function createCompanyControl(db, {
@@ -20,6 +22,9 @@ export function createCompanyControl(db, {
   verifyUsage = () => false,
   verifyRuntimeEvidence = () => false,
   inspectReference = () => false,
+  verifyContextReference = () => false,
+  verifyContextObservation = () => false,
+  providerDeletion,
   verifyDelegation = () => false,
   verifyResult = () => false,
   authenticateActor = () => true,
@@ -133,6 +138,7 @@ export function createCompanyControl(db, {
   });
   const console = createConsoleService(db, { clock, authorize: request => allow('console', request),
     inspectScheduling: ({ actor, taskId }) => tasks.getTask(actor, { taskId }).scheduling_blockers,
+    inspectContextUsage: ({ actor, projectId, taskId }) => contextUsage.summary(actor, { projectId, taskId }),
   });
   const usage = createUsageService(db, {
     clock,
@@ -147,6 +153,26 @@ export function createCompanyControl(db, {
       return !!match && verifyUsage(request) === true;
     },
   });
+  const contextUsage = createContextUsageService(db, {
+    clock,
+    authorize: request => findProject(request.taskId) === request.projectId && allow('context_usage', request),
+    verifyReference: verifyContextReference,
+    verifyObservation(request) {
+      const { actor, phase, scope } = request;
+      if (phase === 'retrieved' || phase === 'prepared') {
+        if (!actor?.agentId || !tasks.verifyLiveAttempt({ ...scope, agentId: actor.agentId,
+          fence: actor.fence, requireRunning: true })) return false;
+      } else if (!db.prepare('SELECT 1 FROM ac_task_attempt WHERE attempt_id=? AND task_id=?').get(scope.attemptId, scope.taskId)) {
+        return false;
+      }
+      return verifyContextObservation(request) === true;
+    },
+  });
+  const providerDeletes = providerDeletion ? createProviderDeletionService(db, {
+    ...providerDeletion,
+    clock,
+    authorize: request => authenticateActor(request.actor) === true && providerDeletion.authorize?.(request) === true,
+  }) : null;
   function presetAdmin(actor, action, args) {
     if (!actor?.principal_id || !allow('presets', { action, actor, args })) {
       const error = new Error('Preset operation is not authorized');
@@ -168,7 +194,7 @@ export function createCompanyControl(db, {
     };
   }
   return Object.freeze({
-    tasks, actions, workspaces, usage, console, evidence, runtimeProfiles,
+    tasks, actions, workspaces, usage, console, evidence, runtimeProfiles, contextUsage, providerDeletes,
     skills: checked(skills), collaboration: checked(collaboration), presets: Object.freeze(presetOperations),
     bindContextVerifier(actor, { taskId, attemptId, fence }) {
       const identity = actor?.principal_id;
