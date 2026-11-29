@@ -17,6 +17,7 @@ import { createContextSelectionService } from './ac-context-selection.mjs';
 import { createRuntimeInvocationService } from './ac-runtime-invocation.mjs';
 import { createDeviceAuth } from './ac-device-auth.mjs';
 import { createReleaseService } from './ac-releases.mjs';
+import { createTaskMemoryBridge } from './ac-task-memory.mjs';
 
 /** Compose the AC services on one database owned by the trusted local host. */
 export function createCompanyControl(db, {
@@ -36,6 +37,7 @@ export function createCompanyControl(db, {
   providerDeletion,
   deviceAuth,
   runtimeInvocation,
+  memoryStore,
   verifyDelegation = () => false,
   verifyResult = () => false,
   authenticateActor = () => true,
@@ -201,6 +203,9 @@ export function createCompanyControl(db, {
     clock,
     authorize: request => authenticateActor(request.actor) === true && providerDeletion.authorize?.(request) === true,
   }) : null;
+  const memory = memoryStore ? createTaskMemoryBridge(db, { tasks, store: memoryStore,
+    authorize: request => allow('memory', request),
+  }) : null;
   const devices = deviceAuth ? createDeviceAuth(db, {
     ...deviceAuth,
     clock,
@@ -242,7 +247,7 @@ export function createCompanyControl(db, {
     };
   }
   return Object.freeze({
-    tasks, actions, workspaces, usage, console, evidence, meetings, releases, runtimeProfiles, contextUsage, contextSelection, providerDeletes, devices, runtime,
+    tasks, actions, workspaces, usage, console, evidence, meetings, releases, runtimeProfiles, contextUsage, contextSelection, providerDeletes, devices, runtime, memory,
     skills: checked(skills), collaboration: checked(collaboration), presets: Object.freeze(presetOperations),
     bindContextVerifier(actor, { taskId, attemptId, fence }) {
       const identity = actor?.principal_id;

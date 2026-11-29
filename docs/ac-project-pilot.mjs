@@ -8,11 +8,13 @@ import { DatabaseSync } from 'node:sqlite';
 import { createManagedCompany } from '../src/ac-company.mjs';
 import { sha256EvidenceValue } from '../src/ac-evidence.mjs';
 import { createTaskScheduler } from '../src/ac-scheduler.mjs';
+import { OperationalStore } from '../src/operations.mjs';
 
 // This project-specific pilot runs a fixed local test suite and stores evidence in a new directory.
 // Roles below identify steps inside the pilot process. They are not authenticated DSH identities.
 const directory = mkdtempSync(join(tmpdir(), 'ac-project-pilot-'));
 const db = new DatabaseSync(join(directory, 'ac.db'));
+const memoryStore = new OperationalStore({ directory: join(directory, 'memory') });
 const evidencePath = join(directory, 'memory-plugin.tap');
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 const projectId = 'agent-company';
@@ -24,7 +26,7 @@ const reason = 'Fixed local AC project pilot';
 
 try {
   db.exec('PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL');
-  const { policy, control } = createManagedCompany(db);
+  const { policy, control } = createManagedCompany(db, { memoryStore });
   policy.bootstrapAdmin({ principalId: controllerId, reason });
   const controller = policy.bindActor(controllerId);
   policy.createProject(controller, { projectId, reason });
@@ -38,6 +40,13 @@ try {
   grant(controllerId, 'evidence', ['record']);
   grant(controllerId, 'console', ['listTasks', 'readTask', 'readActions']);
   grant(workerId, 'tasks', ['start', 'submit']);
+  grant(workerId, 'memory', ['memory:remember', 'memory:get']);
+  const memoryScope = `task:${taskId}`;
+  const capabilities = ['read', 'write'];
+  memoryStore.registerPrincipal({ id: workerId, kind: 'agent' });
+  memoryStore.grant({ principal_id: workerId, scope: memoryScope, actions: capabilities });
+  memoryStore.configureTask({ task_id: taskId, project_id: projectId, principal_id: workerId, mode: 'isolated',
+    read_scopes: [memoryScope], write_scope: memoryScope, capabilities });
   grant(workerId, 'presets', ['modelContext']);
   grant(workerId, 'evidence', ['reattest']);
   grant(reviewerId, 'tasks', ['gate:acceptance']);
@@ -75,6 +84,15 @@ try {
   if (!testsPassed) throw new Error(`Memory plugin regression report did not pass. Evidence directory: ${directory}`, { cause: tests.error });
   const reportBytes = readFileSync(evidencePath);
   const artifactRefs = [`sha256:${sha256(reportBytes)}`];
+  const resultMemory = control.memory.call(worker, { ...binding, family: 'memory', action: 'remember', payload: {
+    title: 'AC 记忆插件回归结果', content: `${passed}/${count} tests passed. Report ${artifactRefs[0]}.`,
+    idempotency_key: 'memory-regression-report-v1', reason: 'Keep a task-scoped observation for independent review',
+  } }).result;
+  assert.equal(resultMemory.state, 'candidate');
+  const candidate = control.memory.call(worker, { ...binding, family: 'memory', action: 'get', payload: {
+    memory_id: resultMemory.memory_id, revision: resultMemory.revision, include_candidate: true,
+  } }).result;
+  assert.equal(candidate.memory_id, resultMemory.memory_id);
   const files = [{ name: 'memory-plugin.tap', content: reportBytes }];
   const attemptId = binding.attemptId;
   control.evidence.record(controller, { files, binding: { kind: 'artifact_manifest', projectId, taskId, attemptId,
@@ -87,7 +105,9 @@ try {
   assert.equal(result.state, 'completed');
   const taskEvents = control.tasks.listEvents(controller, { taskId }).map(event => event.type);
   db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
-  console.log(JSON.stringify({ directory, evidencePath, evidenceRef, taskId, state: result.state, count, passed, taskEvents }));
+  console.log(JSON.stringify({ directory, evidencePath, evidenceRef, taskId, state: result.state, count, passed,
+    memoryCandidateState: resultMemory.state, taskEvents }));
 } finally {
+  memoryStore.close();
   db.close();
 }
