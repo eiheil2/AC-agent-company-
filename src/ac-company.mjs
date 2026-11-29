@@ -55,9 +55,9 @@ export function createCompanyControl(db, {
       throw error;
     }
   }
-  const checked = service => Object.freeze(Object.fromEntries(Object.entries(service).map(([name, operation]) => [name, (actor, ...args) => {
+  const checked = (service, normalize = actor => actor) => Object.freeze(Object.fromEntries(Object.entries(service).map(([name, operation]) => [name, (actor, ...args) => {
     requireActor(actor);
-    return operation(actor, ...args);
+    return operation(normalize(actor), ...args);
   }])));
   const evidence = createEvidenceService(db, { clock, authorize: request => {
     const { projectId, taskId } = request.binding;
@@ -133,9 +133,12 @@ export function createCompanyControl(db, {
     verifyResult(request) {
       const { delegation, result, operation } = request;
       const childTaskId = delegation.child.task_id;
-      if (!tasks.hasAttempt({ taskId: childTaskId, attemptId: result.attempt_id, agentId: delegation.child.principal_id })) return false;
-      if (operation === 'submit' && !tasks.liveAttempt({ taskId: childTaskId, attemptId: result.attempt_id,
-        agentId: delegation.child.principal_id, requireRunning: true })) return false;
+      const child = db.prepare('SELECT revision FROM ac_task WHERE task_id=? AND project_id=?').get(childTaskId, delegation.project_id);
+      if (!child || !tasks.hasAttempt({ taskId: childTaskId, attemptId: result.attempt_id, agentId: delegation.child.principal_id })) return false;
+      const attempt = db.prepare('SELECT task_revision FROM ac_task_attempt WHERE attempt_id=?').get(result.attempt_id);
+      if (result.child_task_revision < attempt.task_revision || result.child_task_revision > child.revision) return false;
+      if (operation === 'submit' && (result.child_task_revision !== child.revision || !tasks.liveAttempt({ taskId: childTaskId,
+        attemptId: result.attempt_id, agentId: delegation.child.principal_id, requireRunning: true }))) return false;
       return verifyResult(request) === true;
     },
   });
@@ -248,7 +251,8 @@ export function createCompanyControl(db, {
   }
   return Object.freeze({
     tasks, actions, workspaces, usage, console, evidence, meetings, releases, runtimeProfiles, contextUsage, contextSelection, providerDeletes, devices, runtime, memory,
-    skills: checked(skills), collaboration: checked(collaboration), presets: Object.freeze(presetOperations),
+    skills: checked(skills), collaboration: checked(collaboration, ({ principal_id, task_id }) => ({ principal_id, task_id })),
+    presets: Object.freeze(presetOperations),
     bindContextVerifier(actor, { taskId, attemptId, fence }) {
       const identity = actor?.principal_id;
       if (!identity || identity !== actor.agentId || !tasks.verifyLiveAttempt({ taskId, attemptId, fence, agentId: identity, requireRunning: true })) {
