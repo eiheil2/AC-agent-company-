@@ -1,0 +1,118 @@
+import { DatabaseSync } from 'node:sqlite';
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createCompanyControl } from '../src/ac-company.mjs';
+import { OperationalStore } from '../src/operations.mjs';
+
+const operator = { principal_id: 'operator' };
+const worker = { principal_id: 'worker-a', agentId: 'worker-a' };
+const taskId = 'sample-task';
+const projectId = 'example';
+const current = control => control.tasks.getTask(operator, { taskId });
+const revision = task => ({ taskId, expectedRevision: task.revision });
+const taskInput = { taskId, projectId, assigneeAgentId: worker.agentId, objective: 'Sample objective',
+  acceptanceRef: 'criteria:1', configVersion: 1, capabilityCeilingRef: 'tools:1' };
+
+function fixture(t) {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  const time = { value: 100 };
+  const control = createCompanyControl(db, {
+    authorize: ({ domain, action, actor }) => (domain === 'tasks' && action === 'assignee_eligible') || actor === operator || actor === worker,
+    verifyTaskEvidence: () => true,
+    verifyActionEvidence: ({ observation }) => observation.evidenceRef === 'provider:verified',
+    clock: () => time.value,
+  });
+  const task = control.tasks.createTask(operator, taskInput);
+  control.tasks.refreshReadiness(operator, revision(task));
+  return { control, time };
+}
+const lease = (control, extra = {}) => control.tasks.lease(operator, { ...revision(current(control)),
+  runtimeId: 'local', adapterVersion: '1', leaseMs: 50, ...extra });
+function start(control, leased) {
+  const binding = { taskId, attemptId: leased.attempt.attempt_id, fence: leased.attempt.fence };
+  control.tasks.start(worker, { ...revision(leased.task), ...binding });
+  return binding;
+}
+
+test('lease transaction pins exact preset role and route and excludes UI from a live model request', t => {
+  const { control, time } = fixture(t);
+  const presetId = 'developers';
+  const roleId = 'captain';
+  control.presets.createPreset(operator, { presetId, captainRoleId: roleId, teamPrompt: 'Coordinate changes',
+    roles: [{ roleId, prompt: 'Review the patch', ui: { label: 'Code review' } }], ui: { notes: 'never rendered to model' } });
+  const bind = runtimeId => control.presets.bindLocalRoute(operator, { presetId, version: 1, roleId,
+    route: { runtimeId, provider: 'opencode', model: 'opencode/deepseek-v4.1-flash-free' } });
+  bind('wrong-runtime');
+  assert.throws(() => lease(control, { presetId, roleId }), { code: 'ATTEMPT_CONFIG' });
+  assert.equal(current(control).state, 'ready');
+  bind('local');
+  const leased = lease(control, { presetId, roleId });
+  const binding = start(control, leased);
+  bind('replacement-runtime');
+  const instance = control.presets.getAgentInstance(operator, { attemptId: binding.attemptId });
+  assert.equal(instance.route.runtimeId, 'local');
+  const context = control.modelContext(worker, binding);
+  assert.deepEqual(context.prompts, { team: 'Coordinate changes', role: 'Review the patch' });
+  assert.ok(!JSON.stringify(context).includes('never rendered to model'));
+  time.value += 50;
+  assert.throws(() => control.modelContext(worker, binding), { code: 'DENIED' });
+  assert.equal(control.presets.getAgentInstance(operator, { attemptId: binding.attemptId }).route.runtimeId, 'local');
+});
+
+test('late dispatch is fenced and an ambiguous durable action blocks same-task handoff until verified reconciliation', t => {
+  const { control, time } = fixture(t);
+  const binding = start(control, lease(control));
+  control.tasks.saveExecutionCheckpoint(worker, { ...binding, ...revision(current(control)),
+    eventWatermark: current(control).event_watermark, recoveryRef: 'recovery:checkpoint' });
+  const args = { value: 1 };
+  const intent = control.actions.createIntent({ projectId, taskId, logicalAction: 'synthetic-side-effect', targetScope: 'fixture',
+    args, requiredApproval: false, policyEpoch: 1, risk: 'normal', actor: worker });
+  const dispatch = { actor: worker, intentId: intent.intentId, args, attemptId: binding.attemptId,
+    fence: binding.fence, invocationId: 'invocation', adapterRequestId: 'request-1' };
+  assert.throws(() => control.actions.dispatch({ ...dispatch, fence: binding.fence + 1 }));
+  const ticket = control.actions.dispatch(dispatch);
+  assert.equal(ticket.idempotencyKey, intent.idempotencyKey);
+  assert.equal(control.tasks.listEvents(operator, { taskId }).at(-1).type, 'action.dispatched');
+  time.value += 50;
+  assert.throws(() => lease(control, { nextAgentId: 'worker-b' }), { code: 'RECONCILIATION_REQUIRED' });
+  control.actions.recordResult({ actor: operator, dispatchId: ticket.dispatchId, outcome: 'succeeded', evidenceRef: 'provider:verified' });
+  const recovered = lease(control, { nextAgentId: 'worker-b' });
+  assert.equal(recovered.task.task_id, taskId);
+  assert.ok(recovered.attempt.fence > binding.fence);
+  assert.equal(control.actions.recoveryBlockers(taskId).length, 0);
+});
+
+test('the memory plugin rebuilds authorized context without advancing task facts and refuses an expired execution fence', t => {
+  const { control, time } = fixture(t);
+  const binding = start(control, lease(control));
+  const task = current(control);
+  const checkpoint = control.tasks.saveExecutionCheckpoint(worker, { ...binding, ...revision(task),
+    eventWatermark: task.event_watermark, recoveryRef: 'recovery:current' });
+  const directory = mkdtempSync(join(realpathSync(tmpdir()), 'ac-company-context-'));
+  const verifier = control.bindContextVerifier(worker, binding);
+  const memory = new OperationalStore({ directory, executionCheckpointVerifier: verifier });
+  t.after(() => {
+    memory.close();
+    if (realpathSync(directory) === directory) rmSync(directory, { recursive: true, force: true });
+  });
+  const identity = { principal_id: worker.principal_id, task_id: taskId };
+  const scope = `project:${projectId}`;
+  const capabilities = ['read', 'write', 'context'];
+  memory.registerPrincipal({ id: worker.principal_id });
+  memory.grant({ principal_id: worker.principal_id, scope, actions: capabilities });
+  memory.configureTask({ ...identity, project_id: projectId, mode: 'normal',
+    read_scopes: [scope], write_scope: scope, capabilities });
+  const view = memory.createContextCheckpoint(identity, { idempotency_key: 'context-1', reason: 'Context rebuild integration',
+    execution_checkpoint_id: checkpoint.checkpointId, execution_checkpoint_hash: checkpoint.checkpointHash });
+  const modelInput = { context_checkpoint_id: view.context_checkpoint_id, budget_tokens: 100 };
+  const before = current(control);
+  assert.equal(memory.rebuildContext(identity, modelInput).send_eligible, false);
+  assert.deepEqual(current(control), before);
+  time.value += 50;
+  assert.throws(() => memory.rebuildContext(identity, modelInput), { code: 'CHECKPOINT_UNVERIFIED' });
+  assert.deepEqual(current(control), before);
+});

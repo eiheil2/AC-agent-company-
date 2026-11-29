@@ -1,0 +1,219 @@
+import { createTaskService } from './ac-tasks.mjs';
+import { createActionService } from './ac-actions.mjs';
+import { createPresetService } from './ac-presets.mjs';
+import { createSkillService } from './ac-skills.mjs';
+import { createWorkspaceService } from './ac-workspaces.mjs';
+import { createCollaborationService } from './ac-collaboration.mjs';
+import { createConsoleService } from './ac-console.mjs';
+import { createUsageService } from './ac-usage.mjs';
+import { createEvidenceService, sha256ActionObservation, sha256EvidenceValue } from './ac-evidence.mjs';
+import { createPolicyService } from './ac-policy.mjs';
+import { assertWritableControlDatabase } from './ac-control-backup.mjs';
+import { createRuntimeProfileService } from './ac-runtime-profile.mjs';
+
+/** Compose the AC services on one database owned by the trusted local host. */
+export function createCompanyControl(db, {
+  authorize = () => false,
+  verifyTaskEvidence,
+  verifyActionEvidence,
+  verifySkillEvidence = () => false,
+  verifyUsage = () => false,
+  verifyRuntimeEvidence = () => false,
+  inspectReference = () => false,
+  verifyDelegation = () => false,
+  verifyResult = () => false,
+  authenticateActor = () => true,
+  authorizeNormalized = authorize,
+  clock = Date.now,
+} = {}) {
+  assertWritableControlDatabase(db);
+  const allow = (domain, request) => authorize({ ...request, domain }) === true;
+  const allowNormalized = (domain, request) => authorizeNormalized({ ...request, domain }) === true;
+  const findProject = taskId => db.prepare('SELECT project_id FROM ac_task WHERE task_id=?').get(taskId)?.project_id;
+  function requireActor(actor) {
+    if (!actor?.principal_id || authenticateActor(actor) !== true) {
+      const error = new Error('An authenticated actor is required');
+      error.code = 'DENIED';
+      throw error;
+    }
+  }
+  const checked = service => Object.freeze(Object.fromEntries(Object.entries(service).map(([name, operation]) => [name, (actor, ...args) => {
+    requireActor(actor);
+    return operation(actor, ...args);
+  }])));
+  const evidence = createEvidenceService(db, { clock, authorize: request => {
+    const { projectId, taskId } = request.binding;
+    return findProject(taskId) === projectId && allow('evidence', { ...request, action: request.operation, projectId, taskId });
+  } });
+  function verifyTaskRecord(request) {
+    const { actor, task, operation, gate, decision, evidenceRef, checkpoint, attempt, artifactRefs } = request;
+    const scope = { projectId: task.project_id, taskId: task.task_id };
+    if (operation === 'gate') return evidence.reattest(actor, { evidenceRef, binding: { ...scope,
+      kind: 'gate', taskRevision: task.revision, attemptId: task.current_attempt_id, gate, decision } });
+    if (operation === 'submit') return evidence.hasAttestation(actor, { binding: { ...scope, kind: 'artifact_manifest',
+      attemptId: attempt.attempt_id, fence: attempt.fence, taskRevision: task.revision, manifestHash: sha256EvidenceValue(artifactRefs) } });
+    if (!checkpoint) return false;
+    if (operation !== 'save_execution' && request.subsequentEvents.some(item => !['execution_checkpoint_saved', 'lease_renewed',
+      'task_paused', 'emergency_stopped'].includes(item.type))) return false;
+    return evidence.hasAttestation(actor, { binding: { ...scope, kind: 'execution_checkpoint', attemptId: checkpoint.attemptId,
+      eventWatermark: checkpoint.eventWatermark, checkpointHash: sha256EvidenceValue(checkpoint) } });
+  }
+  const presets = createPresetService(db, {
+    verifyAttempt(binding) {
+      const attempt = tasks.liveAttempt(binding);
+      return attempt !== null && attempt.preset_id === binding.presetId &&
+        attempt.config_version === binding.version && attempt.role_id === binding.roleId;
+    },
+  });
+  const tasks = createTaskService(db, {
+    clock,
+    authorize: request => allow('tasks', request),
+    verifyEvidence: verifyTaskEvidence ?? verifyTaskRecord,
+    recoveryBlockers: taskId => actions.recoveryBlockers(taskId),
+    onLease({ attempt }) {
+      if (attempt.preset_id === null) return true;
+      const record = presets.createAgentInstance({ attemptId: attempt.attempt_id, taskId: attempt.task_id,
+        agentId: attempt.agent_id, presetId: attempt.preset_id, roleId: attempt.role_id, version: attempt.config_version });
+      return record.route.runtimeId === attempt.runtime_id &&
+        (record.route.adapterVersion === undefined || record.route.adapterVersion === attempt.adapter_version);
+    },
+  });
+  const actions = createActionService(db, {
+    clock,
+    authorize(request) {
+      const { intent, operation, actor, dispatch } = request;
+      if (findProject(intent.taskId) !== intent.projectId) return false;
+      if (operation === 'dispatch' && (!actor?.agentId || !tasks.verifyLiveAttempt({ taskId: intent.taskId,
+        attemptId: dispatch.attemptId, agentId: actor.agentId, fence: dispatch.fence, requireRunning: true }))) return false;
+      return allow('actions', request);
+    },
+    verifyEvidence: verifyActionEvidence ?? (({ actor, intent, dispatch, observation }) => evidence.reattest(actor, {
+      evidenceRef: observation.evidenceRef,
+      binding: { kind: 'action', projectId: intent.projectId, taskId: intent.taskId, attemptId: dispatch.attemptId, fence: dispatch.fence,
+        intentId: intent.intentId, dispatchId: dispatch.dispatchId, observationHash: sha256ActionObservation(observation) },
+    })),
+    onEvent: event => { tasks.appendExternalEvent(event); },
+  });
+  const workspaces = createWorkspaceService(db, {
+    authorize: request => allow('workspaces', request),
+    isFenceCurrent: binding => findProject(binding.taskId) === binding.projectId && tasks.verifyLiveAttempt(binding),
+  });
+  const skills = createSkillService(db, { authorize: request => allowNormalized('skills', request), verifyTestEvidence: verifySkillEvidence, clock });
+  const collaboration = createCollaborationService(db, {
+    clock,
+    authorize: request => allowNormalized('collaboration', request),
+    inspectReference,
+    verifyDelegation(request) {
+      const { delegation, operation } = request;
+      const child = db.prepare('SELECT * FROM ac_task WHERE task_id=?').get(delegation.child.task_id);
+      if (!child || child.project_id !== delegation.project_id || child.parent_task_id !== delegation.parent.task_id ||
+          child.assignee_agent_id !== delegation.child.principal_id || child.memory_mode !== delegation.memory_mode ||
+          operation === 'create' && child.revision !== delegation.dependency_revision) return false;
+      return verifyDelegation(request) === true;
+    },
+    verifyResult(request) {
+      const { delegation, result, operation } = request;
+      const childTaskId = delegation.child.task_id;
+      if (!tasks.hasAttempt({ taskId: childTaskId, attemptId: result.attempt_id, agentId: delegation.child.principal_id })) return false;
+      if (operation === 'submit' && !tasks.liveAttempt({ taskId: childTaskId, attemptId: result.attempt_id,
+        agentId: delegation.child.principal_id, requireRunning: true })) return false;
+      return verifyResult(request) === true;
+    },
+  });
+  const runtimeProfiles = createRuntimeProfileService(db, {
+    clock,
+    authorize: request => allow('runtime_profiles', request),
+    verifyEvidence: verifyRuntimeEvidence,
+    verifyAttempt(binding) {
+      const attempt = tasks.liveAttempt(binding);
+      return !!attempt && findProject(binding.taskId) === binding.projectId &&
+        attempt.config_version === binding.version && attempt.runtime_id === binding.route.runtimeId &&
+        attempt.adapter_version === binding.route.adapterVersion;
+    },
+  });
+  const console = createConsoleService(db, { clock, authorize: request => allow('console', request),
+    inspectScheduling: ({ actor, taskId }) => tasks.getTask(actor, { taskId }).scheduling_blockers,
+  });
+  const usage = createUsageService(db, {
+    clock,
+    authorize: request => allow('usage', { ...request, action: request.operation, taskId: request.usage?.taskId ?? request.rootTaskId }),
+    verifyUsage(request) {
+      const { taskId, projectId, rootTaskId, attemptId } = request.usage;
+      const match = db.prepare(`WITH RECURSIVE lineage(id, parent) AS (
+        SELECT task_id,parent_task_id FROM ac_task WHERE task_id=? AND project_id=?
+        UNION SELECT t.task_id,t.parent_task_id FROM ac_task t JOIN lineage l ON l.parent=t.task_id WHERE t.project_id=?
+      ) SELECT 1 FROM lineage JOIN ac_task_attempt a ON a.task_id=? AND a.attempt_id=? WHERE lineage.id=?`)
+        .get(taskId, projectId, projectId, taskId, attemptId, rootTaskId);
+      return !!match && verifyUsage(request) === true;
+    },
+  });
+  function presetAdmin(actor, action, args) {
+    if (!actor?.principal_id || !allow('presets', { action, actor, args })) {
+      const error = new Error('Preset operation is not authorized');
+      error.code = 'DENIED';
+      throw error;
+    }
+  }
+  const presetOperations = {};
+  for (const action of ['createPreset', 'revisePreset', 'getPreset', 'listPresets', 'exportPreset', 'getImport', 'adoptImport', 'bindLocalRoute', 'getAgentInstance']) {
+    presetOperations[action] = (actor, args) => {
+      presetAdmin(actor, action, args);
+      return presets[action](args);
+    };
+  }
+  for (const [action, principalField] of [['stageImport', 'importerId'], ['reviewImport', 'reviewerId'], ['revokeImport', 'actorId']]) {
+    presetOperations[action] = (actor, args) => {
+      presetAdmin(actor, action, args);
+      return presets[action]({ ...args, [principalField]: actor.principal_id });
+    };
+  }
+  return Object.freeze({
+    tasks, actions, workspaces, usage, console, evidence, runtimeProfiles,
+    skills: checked(skills), collaboration: checked(collaboration), presets: Object.freeze(presetOperations),
+    bindContextVerifier(actor, { taskId, attemptId, fence }) {
+      const identity = actor?.principal_id;
+      if (!identity || identity !== actor.agentId || !tasks.verifyLiveAttempt({ taskId, attemptId, fence, agentId: identity, requireRunning: true })) {
+        const error = new Error('Context verifier requires a current worker lease');
+        error.code = 'DENIED';
+        throw error;
+      }
+      return ref => {
+        if (ref?.task_id !== taskId || ref.principal_id !== identity) return false;
+        try {
+          return tasks.verifyContextExecution(actor, { taskId, attemptId, fence,
+            checkpointId: ref.execution_checkpoint_id, checkpointHash: ref.execution_checkpoint_hash });
+        } catch (error) {
+          if (['DENIED', 'STALE_ATTEMPT', 'CHECKPOINT_STALE', 'CHECKPOINT_REQUIRED', 'RECONCILIATION_REQUIRED', 'EVIDENCE', 'INTEGRITY'].includes(error.code)) return false;
+          throw error;
+        }
+      };
+    },
+    modelContext(actor, { taskId, attemptId, fence }) {
+      const binding = { taskId, attemptId, fence, agentId: actor?.agentId, requireRunning: true };
+      if (!binding.agentId || !tasks.verifyLiveAttempt(binding) || !allow('presets', { action: 'modelContext', actor, ...binding })) {
+        const error = new Error('Current running attempt is not authorized');
+        error.code = 'DENIED';
+        throw error;
+      }
+      return presets.getModelContext({ taskId, attemptId, agentId: binding.agentId });
+    },
+  });
+}
+
+/** Trusted local host API. The host must authenticate a principal before issuing a policy handle. */
+export function createManagedCompany(db, {
+  clock = Date.now,
+  verifyCapabilityCeiling,
+  ...services
+} = {}) {
+  assertWritableControlDatabase(db);
+  const policy = createPolicyService(db, { clock, verifyCapabilityCeiling });
+  const control = createCompanyControl(db, {
+    ...services,
+    clock,
+    authorize: policy.authorize,
+    authorizeNormalized: policy.authorizeTrustedIdentity,
+    authenticateActor: policy.isAuthenticated,
+  });
+  return Object.freeze({ policy, control });
+}

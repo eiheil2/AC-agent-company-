@@ -2,6 +2,18 @@
 
 按照《多 Agent 记忆系统设计稿 v4.3》实现的本地记忆系统，使用 Node.js 内置 SQLite，提供核心 API、本地管理 CLI 和 DeepSeek Harness 插件。OpenCode 与 AGY 的配置及验收方法见 [DSH 模型路由](docs/dsh-model-bridges.md)。
 
+## AC 控制面试用
+
+使用 Node.js 26 及以上版本，在仓库根目录执行以下命令。试用会创建独立的本地 SQLite 数据库，运行本项目的记忆插件回归，并记录任务、执行尝试、证据和验收。
+
+```sh
+npm ci
+npm test
+node docs/ac-project-pilot.mjs
+```
+
+试用输出包含数据库目录路径，随后可用 `node company-cli.mjs status` 查询。控制面能力、验收场景和恢复限制见[控制面进度](docs/ac-company-status.md)。
+
 ## 目录
 
 | 目录 | 内容 |

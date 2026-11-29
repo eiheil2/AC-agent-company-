@@ -1,0 +1,90 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { createManagedCompany } from '../src/ac-company.mjs';
+import { sha256EvidenceValue } from '../src/ac-evidence.mjs';
+
+// This project-specific pilot runs a fixed local test suite and stores evidence in a new directory.
+// Roles below identify steps inside the pilot process. They are not authenticated DSH identities.
+const directory = mkdtempSync(join(tmpdir(), 'ac-project-pilot-'));
+const db = new DatabaseSync(join(directory, 'ac.db'));
+const evidencePath = join(directory, 'memory-plugin.tap');
+const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
+const projectId = 'agent-company';
+const taskId = 'ac-memory-regression';
+const controllerId = 'project-controller';
+const workerId = 'local-test-runner';
+const reviewerId = 'test-report-verifier';
+const reason = 'Fixed local AC project pilot';
+
+try {
+  db.exec('PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL');
+  const { policy, control } = createManagedCompany(db);
+  policy.bootstrapAdmin({ principalId: controllerId, reason });
+  const controller = policy.bindActor(controllerId);
+  policy.createProject(controller, { projectId, reason });
+  policy.registerPrincipal(controller, { principalId: workerId, kind: 'agent', reason });
+  policy.registerPrincipal(controller, { principalId: reviewerId, kind: 'human', accountRole: 'user', reason });
+  for (const principalId of [workerId, reviewerId]) policy.setMembership(controller, { projectId, principalId, active: true, reason });
+  function grant(principalId, domain, actions) {
+    for (const action of actions) policy.setGrant(controller, { projectId, principalId, domain, action, allow: true, reason });
+  }
+  grant(controllerId, 'tasks', ['create', 'schedule', 'read', 'lease', 'attempt_config', 'events']);
+  grant(controllerId, 'evidence', ['record']);
+  grant(controllerId, 'console', ['readTask', 'readActions']);
+  grant(workerId, 'tasks', ['start', 'submit']);
+  grant(workerId, 'presets', ['modelContext']);
+  grant(workerId, 'evidence', ['reattest']);
+  grant(reviewerId, 'tasks', ['gate:acceptance']);
+  grant(reviewerId, 'evidence', ['record', 'reattest']);
+  const reviewer = policy.bindActor(reviewerId);
+  const presetId = 'ac-project-tests';
+  const roleId = 'test-runner';
+  control.presets.createPreset(controller, { presetId, captainRoleId: roleId,
+    roles: [{ roleId, prompt: 'Run the fixed local memory plugin test suite.' }],
+    ui: { label: 'AC project validation', notes: 'Kept outside model input' } });
+  control.presets.bindLocalRoute(controller, { presetId, roleId, version: 1,
+    route: { runtimeId: 'local-node', provider: 'local', model: 'none', adapterVersion: '1' } });
+  const readTask = () => control.tasks.getTask(controller, { taskId });
+  const latest = () => ({ taskId, expectedRevision: readTask().revision });
+  control.tasks.createTask(controller, { taskId, projectId, assigneeAgentId: workerId,
+    objective: 'Run the memory plugin regression suite for AC', acceptanceRef: 'tap-all-pass-v1', configVersion: 1,
+    capabilityCeilingRef: 'fixed-local-test-command', memoryMode: 'isolated' });
+  control.tasks.refreshReadiness(controller, latest());
+  const { attempt } = control.tasks.lease(controller, { ...latest(), presetId, roleId, runtimeId: 'local-node', adapterVersion: '1', leaseMs: 180_000 });
+  const binding = { taskId, attemptId: attempt.attempt_id, fence: attempt.fence };
+  const worker = policy.bindActor(workerId, binding);
+  control.tasks.start(worker, { ...latest(), ...binding });
+  const context = control.modelContext(worker, binding);
+  assert.deepEqual(Object.keys(context), ['prompts', 'defaultSkills', 'taintLabels']);
+  const tests = spawnSync(process.execPath, ['--test', '--test-reporter=tap', 'test/plugin.test.mjs', 'test/ac-child-memory.test.mjs'], {
+    encoding: 'utf8', timeout: 120_000, maxBuffer: 2 * 1024 * 1024,
+  });
+  const stdout = tests.stdout ?? '';
+  writeFileSync(evidencePath, stdout, { mode: 0o600, flag: 'wx' });
+  const count = Number(stdout.match(/^# tests (\d+)$/m)?.[1]);
+  const passed = Number(stdout.match(/^# pass (\d+)$/m)?.[1]);
+  const testsPassed = tests.status === 0 && Number.isInteger(count) && count > 0 && passed === count && /^# fail 0$/m.test(stdout);
+  if (!testsPassed) throw new Error(`Memory plugin regression report did not pass. Evidence directory: ${directory}`, { cause: tests.error });
+  const reportBytes = readFileSync(evidencePath);
+  const artifactRefs = [`sha256:${sha256(reportBytes)}`];
+  const files = [{ name: 'memory-plugin.tap', content: reportBytes }];
+  const attemptId = binding.attemptId;
+  control.evidence.record(controller, { files, binding: { kind: 'artifact_manifest', projectId, taskId, attemptId,
+    fence: binding.fence, taskRevision: readTask().revision, manifestHash: sha256EvidenceValue(artifactRefs) } });
+  control.tasks.submitForReview(worker, { ...latest(), ...binding, artifactRefs });
+  const { evidenceRef } = control.evidence.record(reviewer, { files, binding: { kind: 'gate', projectId, taskId, attemptId,
+    taskRevision: readTask().revision, gate: 'acceptance', decision: 'approved' } });
+  assert.throws(() => control.tasks.decideGate(worker, { ...latest(), gate: 'acceptance', decision: 'approved', evidenceRef }), { code: 'DENIED' });
+  const result = control.tasks.decideGate(reviewer, { ...latest(), gate: 'acceptance', decision: 'approved', evidenceRef });
+  assert.equal(result.state, 'completed');
+  const taskEvents = control.tasks.listEvents(controller, { taskId }).map(event => event.type);
+  db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+  console.log(JSON.stringify({ directory, evidencePath, evidenceRef, taskId, state: result.state, count, passed, taskEvents }));
+} finally {
+  db.close();
+}

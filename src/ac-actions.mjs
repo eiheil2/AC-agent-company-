@@ -1,0 +1,565 @@
+import { createHash, randomUUID } from 'node:crypto';
+
+const RETRYABLE_STATES = new Set(['ready', 'preexecution_failed']);
+const RESULT_STATES = new Set(['succeeded', 'preexecution_failed', 'partial', 'postexecution_failed']);
+const INCOMPLETE_STATES = new Set(['partial', 'postexecution_failed']);
+
+export class ActionError extends Error {
+  constructor(code, message, options) {
+    super(message, options);
+    this.name = 'ActionError';
+    this.code = code;
+  }
+}
+
+function fail(code, message, options) {
+  throw new ActionError(code, message, options);
+}
+
+function text(value, name, maxLength = 256) {
+  if (typeof value !== 'string' || !value.trim() || value.length > maxLength ||
+      !value.isWellFormed() || /[\x00-\x1f\x7f]/.test(value)) {
+    fail('INVALID_ACTION_INPUT', `${name} must be nonempty text of at most ${maxLength} characters`);
+  }
+  return value;
+}
+
+function optionalText(value, name, maxLength) {
+  return value == null ? null : text(value, name, maxLength);
+}
+
+function wholeNumber(value, name, minimum = 0) {
+  if (!Number.isSafeInteger(value) || value < minimum) {
+    fail('INVALID_ACTION_INPUT', `${name} must be a safe integer greater than or equal to ${minimum}`);
+  }
+  return value;
+}
+
+// Sort object keys and reject JavaScript values that cannot round-trip as JSON.
+function canonicalJson(value, name, depth = 0, parents = new Set()) {
+  const invalid = () => fail('INVALID_ACTION_INPUT', `${name} must be plain, acyclic JSON`);
+  if (depth > 64) invalid();
+  if (value === null || typeof value === 'boolean' || typeof value === 'string') return JSON.stringify(value);
+  if (typeof value === 'number' && Number.isFinite(value) && !Object.is(value, -0)) return JSON.stringify(value);
+  if (typeof value !== 'object' || parents.has(value) || Object.getOwnPropertySymbols(value).length) invalid();
+  const array = Array.isArray(value);
+  const prototype = Object.getPrototypeOf(value);
+  if (array ? prototype !== Array.prototype : prototype !== Object.prototype && prototype !== null) invalid();
+  const keys = Object.getOwnPropertyNames(value).filter(key => !array || key !== 'length');
+  if (array && (keys.length !== value.length || keys.some((key, index) => key !== String(index)))) invalid();
+  if (!array) keys.sort();
+  parents.add(value);
+  try {
+    const entries = keys.map(key => {
+      const descriptor = Object.getOwnPropertyDescriptor(value, key);
+      if (!descriptor?.enumerable || !Object.hasOwn(descriptor, 'value')) invalid();
+      const encoded = canonicalJson(descriptor.value, name, depth + 1, parents);
+      return array ? encoded : `${JSON.stringify(key)}:${encoded}`;
+    });
+    return array ? `[${entries.join(',')}]` : `{${entries.join(',')}}`;
+  } finally {
+    parents.delete(value);
+  }
+}
+
+function hash(value) {
+  return createHash('sha256').update(value).digest('hex');
+}
+
+function actionIdentity({ projectId, taskId, logicalAction, targetScope, args }) {
+  text(projectId, 'projectId');
+  text(taskId, 'taskId');
+  text(logicalAction, 'logicalAction');
+  text(targetScope, 'targetScope', 2048);
+  const argsJson = canonicalJson(args, 'args');
+  const normalizedArgsHash = hash(argsJson);
+  const idempotencyKey = hash(JSON.stringify(['ac-action-v1', projectId, taskId, logicalAction, targetScope, normalizedArgsHash]));
+  return { argsJson, normalizedArgsHash, idempotencyKey };
+}
+
+function frozenJson(value) {
+  if (value && typeof value === 'object') {
+    for (const child of Object.values(value)) frozenJson(child);
+    Object.freeze(value);
+  }
+  return value;
+}
+
+function isAsyncResult(value) {
+  if (value == null || typeof value.then !== 'function') return false;
+  Promise.resolve(value).catch(() => {});
+  return true;
+}
+
+function requireTrustedDecision(hook, context, code) {
+  let decision;
+  try {
+    decision = hook?.(Object.freeze(context));
+    isAsyncResult(decision);
+  } catch (cause) {
+    fail(code, `Trusted ${context.operation} check failed`, { cause });
+  }
+  if (decision !== true) fail(code, `Trusted ${context.operation} check did not approve`);
+}
+
+const SCHEMA = `
+  CREATE TABLE IF NOT EXISTS main.ac_action_intents (
+    intent_id TEXT PRIMARY KEY NOT NULL,
+    project_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    logical_action TEXT NOT NULL,
+    target_scope TEXT NOT NULL,
+    normalized_args_hash TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    risk TEXT NOT NULL,
+    required_approval INTEGER NOT NULL CHECK (required_approval IN (0, 1)),
+    policy_epoch INTEGER NOT NULL CHECK (policy_epoch >= 0),
+    created_at INTEGER NOT NULL,
+    UNIQUE (project_id, task_id, logical_action, target_scope, normalized_args_hash)
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS main.ac_action_task_intents ON ac_action_intents (task_id, intent_id);
+
+  CREATE TABLE IF NOT EXISTS main.ac_action_intent_policy_epochs (
+    intent_id TEXT NOT NULL REFERENCES ac_action_intents (intent_id),
+    previous_policy_epoch INTEGER NOT NULL CHECK (previous_policy_epoch >= 0),
+    policy_epoch INTEGER NOT NULL CHECK (policy_epoch > previous_policy_epoch),
+    refreshed_at INTEGER NOT NULL,
+    invalidated_approval_ids_json TEXT NOT NULL,
+    PRIMARY KEY (intent_id, policy_epoch)
+  ) STRICT;
+  CREATE TRIGGER IF NOT EXISTS main.ac_action_keep_policy_epoch_update
+    BEFORE UPDATE ON ac_action_intent_policy_epochs
+    BEGIN SELECT RAISE(ABORT, 'action policy refresh history is immutable'); END;
+  CREATE TRIGGER IF NOT EXISTS main.ac_action_keep_policy_epoch_delete
+    BEFORE DELETE ON ac_action_intent_policy_epochs
+    BEGIN SELECT RAISE(ABORT, 'action policy refresh history is immutable'); END;
+  CREATE TRIGGER IF NOT EXISTS main.ac_action_keep_policy_epoch_replace
+    BEFORE INSERT ON ac_action_intent_policy_epochs
+    WHEN EXISTS (SELECT 1 FROM ac_action_intent_policy_epochs WHERE intent_id = NEW.intent_id AND policy_epoch = NEW.policy_epoch)
+    BEGIN SELECT RAISE(ABORT, 'action policy refresh history is immutable'); END;
+
+  CREATE TABLE IF NOT EXISTS main.ac_action_approvals (
+    approval_id TEXT PRIMARY KEY NOT NULL,
+    intent_id TEXT NOT NULL REFERENCES ac_action_intents (intent_id),
+    normalized_args_hash TEXT NOT NULL,
+    policy_epoch INTEGER NOT NULL,
+    requested_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL CHECK (expires_at > requested_at),
+    approved_at INTEGER,
+    revoked_at INTEGER,
+    consumed_at INTEGER,
+    CHECK (consumed_at IS NULL OR (approved_at IS NOT NULL AND revoked_at IS NULL))
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS main.ac_action_intent_approvals ON ac_action_approvals (intent_id, requested_at);
+
+  CREATE TABLE IF NOT EXISTS main.ac_action_dispatches (
+    dispatch_seq INTEGER PRIMARY KEY,
+    dispatch_id TEXT NOT NULL UNIQUE,
+    intent_id TEXT NOT NULL REFERENCES ac_action_intents (intent_id),
+    attempt_id TEXT NOT NULL,
+    fence INTEGER NOT NULL CHECK (fence > 0),
+    invocation_id TEXT NOT NULL,
+    adapter_request_id TEXT NOT NULL,
+    provider_request_id TEXT,
+    approval_id TEXT UNIQUE REFERENCES ac_action_approvals (approval_id),
+    dispatched_at INTEGER NOT NULL,
+    UNIQUE (intent_id, adapter_request_id)
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS main.ac_action_intent_dispatches ON ac_action_dispatches (intent_id, dispatch_seq);
+
+  CREATE TABLE IF NOT EXISTS main.ac_action_observations (
+    observation_seq INTEGER PRIMARY KEY,
+    dispatch_id TEXT NOT NULL REFERENCES ac_action_dispatches (dispatch_id),
+    state TEXT NOT NULL CHECK (state IN ('pending', 'succeeded', 'preexecution_failed', 'partial', 'postexecution_failed', 'resolved')),
+    provider_operation_id TEXT,
+    observed_result_json TEXT NOT NULL,
+    evidence_ref TEXT NOT NULL,
+    verification_method TEXT,
+    error_class TEXT,
+    observed_at INTEGER NOT NULL,
+    UNIQUE (dispatch_id, state)
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS main.ac_action_dispatch_observations ON ac_action_observations (dispatch_id, observation_seq);
+`;
+
+const INTENT_FIELDS = `intent_id AS intentId, project_id AS projectId, task_id AS taskId,
+  logical_action AS logicalAction, target_scope AS targetScope, normalized_args_hash AS normalizedArgsHash,
+  idempotency_key AS idempotencyKey, risk, required_approval AS requiredApproval,
+  COALESCE((SELECT MAX(epochs.policy_epoch) FROM main.ac_action_intent_policy_epochs AS epochs
+    WHERE epochs.intent_id = ac_action_intents.intent_id), policy_epoch) AS policyEpoch, created_at AS createdAt`;
+const APPROVAL_FIELDS = `approval_id AS approvalId, intent_id AS intentId, normalized_args_hash AS normalizedArgsHash,
+  policy_epoch AS policyEpoch, requested_at AS requestedAt, expires_at AS expiresAt, approved_at AS approvedAt,
+  revoked_at AS revokedAt, consumed_at AS consumedAt`;
+const DISPATCH_FIELDS = `dispatch_id AS dispatchId, intent_id AS intentId, attempt_id AS attemptId, fence,
+  invocation_id AS invocationId, adapter_request_id AS adapterRequestId, provider_request_id AS providerRequestId,
+  approval_id AS approvalId, dispatched_at AS dispatchedAt`;
+const OBSERVATION_FIELDS = `state, provider_operation_id AS providerOperationId, evidence_ref AS evidenceRef,
+  verification_method AS verificationMethod, error_class AS errorClass, observed_result_json AS resultJson,
+  observed_at AS observedAt`;
+
+function approvalStatus(approval, now) {
+  if (approval.consumedAt !== null) return 'consumed';
+  if (approval.revokedAt !== null) return 'revoked';
+  if (approval.expiresAt <= now) return 'expired';
+  return approval.approvedAt === null ? 'pending' : 'approved';
+}
+
+/**
+ * Host-only, synchronous ledger on a caller-owned node:sqlite DatabaseSync.
+ * authorize and verifyEvidence receive operation context and must return literal true.
+ * onEvent runs in the same transaction and may write local task events and Outbox rows
+ * on this connection. Hooks must finish synchronously and leave the transaction open.
+ * clock returns Unix milliseconds. Use a persistent SQLite connection configured for
+ * durable commits in production.
+ *
+ * Only a newly returned dispatch ticket permits a provider call. Pass its immutable
+ * args and idempotencyKey through unchanged. An unknown, pending, or incomplete
+ * outcome requires reconciliation against the recorded operation or human evidence.
+ * refreshIntentPolicy authorizes the proposed epoch for the same payload and requires
+ * fresh approval after an epoch change. Read methods can join the host's transaction.
+ */
+export function createActionService(db, { authorize, verifyEvidence, clock = Date.now, onEvent } = {}) {
+  if (!db || typeof db.exec !== 'function' || typeof db.prepare !== 'function' || typeof db.isTransaction !== 'boolean') {
+    fail('INVALID_ACTION_CONFIG', 'A node:sqlite DatabaseSync connection is required');
+  }
+  for (const [name, hook] of Object.entries({ authorize, verifyEvidence, clock, onEvent })) {
+    if (hook !== undefined && (typeof hook !== 'function' || hook.constructor?.name === 'AsyncFunction')) {
+      fail('INVALID_ACTION_CONFIG', `${name} must be synchronous`);
+    }
+  }
+
+  // A ticket must be returned only after this service's COMMIT succeeds.
+  function write(fn) {
+    if (db.isTransaction) fail('ACTION_TRANSACTION_ACTIVE', 'Ledger writes require a top-level transaction');
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = fn();
+      db.exec('COMMIT');
+      return result;
+    } catch (cause) {
+      if (db.isTransaction) {
+        try { db.exec('ROLLBACK'); }
+        catch (rollbackError) { throw new AggregateError([cause, rollbackError], 'Action ledger transaction and rollback failed'); }
+      }
+      throw cause;
+    }
+  }
+
+  write(() => db.exec(SCHEMA));
+  const now = () => wholeNumber(clock(), 'clock result');
+  const get = (sql, ...values) => db.prepare(sql).get(...values);
+  const all = (sql, ...values) => db.prepare(sql).all(...values);
+  const run = (sql, ...values) => db.prepare(sql).run(...values);
+
+  function gate(operation, actor, intent, at, details = {}) {
+    requireTrustedDecision(authorize, { operation, actor, intent, now: at, ...details }, 'ACTION_NOT_AUTHORIZED');
+  }
+
+  function emit(type, intent, at, details = {}) {
+    const event = Object.freeze({ type, taskId: intent.taskId, projectId: intent.projectId, intentId: intent.intentId, at, ...details });
+    if (isAsyncResult(onEvent?.(event))) fail('INVALID_ACTION_CONFIG', 'onEvent must finish synchronously');
+  }
+
+  function latestObservation(dispatchId) {
+    return get(`SELECT ${OBSERVATION_FIELDS} FROM main.ac_action_observations
+      WHERE dispatch_id = ? ORDER BY observation_seq DESC LIMIT 1`, dispatchId);
+  }
+
+  function latestDispatch(intentId) {
+    return get(`SELECT ${DISPATCH_FIELDS} FROM main.ac_action_dispatches
+      WHERE intent_id = ? ORDER BY dispatch_seq DESC LIMIT 1`, intentId);
+  }
+
+  function intentView(row) {
+    if (!row) return null;
+    const dispatch = latestDispatch(row.intentId);
+    const observation = dispatch && latestObservation(dispatch.dispatchId);
+    return Object.freeze({ ...row, requiredApproval: Boolean(row.requiredApproval),
+      state: observation?.state ?? (dispatch ? 'unknown' : 'ready'), dispatchId: dispatch?.dispatchId ?? null,
+      providerOperationId: observation?.providerOperationId ?? null });
+  }
+
+  function getIntent(intentId) {
+    return intentView(get(`SELECT ${INTENT_FIELDS} FROM main.ac_action_intents WHERE intent_id = ?`, text(intentId, 'intentId')));
+  }
+
+  function requireIntent(intentId) {
+    const intent = getIntent(intentId);
+    if (!intent) fail('ACTION_NOT_FOUND', 'Action intent does not exist');
+    return intent;
+  }
+
+  function readApproval(approvalId, at) {
+    const row = get(`SELECT ${APPROVAL_FIELDS} FROM main.ac_action_approvals WHERE approval_id = ?`, text(approvalId, 'approvalId'));
+    return row ? Object.freeze({ ...row, state: approvalStatus(row, at) }) : null;
+  }
+
+  function requireApproval(approvalId, at) {
+    const approval = readApproval(approvalId, at);
+    if (!approval) fail('APPROVAL_NOT_FOUND', 'Action approval does not exist');
+    return approval;
+  }
+
+  function dispatchView(row) {
+    if (!row) return null;
+    const observation = latestObservation(row.dispatchId);
+    return Object.freeze({ ...row, observation: observation ? observationView(observation) : null,
+      state: observation?.state ?? 'unknown', providerOperationId: observation?.providerOperationId ?? null });
+  }
+
+  function observationView({ resultJson, ...observation }) {
+    return Object.freeze({ ...observation, finality: observation.state === 'pending' ? 'pending' : 'final',
+      observedResult: frozenJson(JSON.parse(resultJson)) });
+  }
+
+  function getDispatch(dispatchId) {
+    return dispatchView(get(`SELECT ${DISPATCH_FIELDS} FROM main.ac_action_dispatches WHERE dispatch_id = ?`, text(dispatchId, 'dispatchId')));
+  }
+
+  function currentDispatch(dispatchId) {
+    const dispatch = getDispatch(dispatchId);
+    if (!dispatch) fail('DISPATCH_NOT_FOUND', 'Action dispatch does not exist');
+    const intent = requireIntent(dispatch.intentId);
+    if (intent.dispatchId !== dispatchId) fail('ACTION_DISPATCH_STALE', 'A newer dispatch exists for this action');
+    return { intent, dispatch };
+  }
+
+  function requireDispatchable(intent) {
+    if (!RETRYABLE_STATES.has(intent.state)) fail('ACTION_DISPATCH_BLOCKED', `Action is ${intent.state}`);
+  }
+
+  function findByKey(idempotencyKey) {
+    return intentView(get(`SELECT ${INTENT_FIELDS} FROM main.ac_action_intents WHERE idempotency_key = ?`, idempotencyKey));
+  }
+
+  function findIntent(identity) {
+    return findByKey(actionIdentity(identity).idempotencyKey);
+  }
+
+  function createIntent({ projectId, taskId, logicalAction, targetScope, args, risk, requiredApproval, policyEpoch, actor }) {
+    text(risk, 'risk');
+    if (typeof requiredApproval !== 'boolean') fail('INVALID_ACTION_INPUT', 'requiredApproval must be boolean');
+    wholeNumber(policyEpoch, 'policyEpoch');
+    const { argsJson, normalizedArgsHash, idempotencyKey } = actionIdentity({ projectId, taskId, logicalAction, targetScope, args });
+    return write(() => {
+      const createdAt = now();
+      const existing = findByKey(idempotencyKey);
+      const intent = existing ?? Object.freeze({ intentId: randomUUID(), projectId, taskId, logicalAction, targetScope,
+        normalizedArgsHash, idempotencyKey, risk, requiredApproval, policyEpoch, createdAt, state: 'ready',
+        dispatchId: null, providerOperationId: null });
+      gate('createIntent', actor, intent, createdAt, { args: frozenJson(JSON.parse(argsJson)) });
+      if (existing) {
+        if (existing.risk !== risk || existing.requiredApproval !== requiredApproval || existing.policyEpoch !== policyEpoch) {
+          fail('ACTION_INTENT_CONFLICT', 'The logical action already has different policy metadata');
+        }
+        return existing;
+      }
+      run(`INSERT INTO main.ac_action_intents
+        (intent_id, project_id, task_id, logical_action, target_scope, normalized_args_hash, idempotency_key,
+          risk, required_approval, policy_epoch, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      intent.intentId, projectId, taskId, logicalAction, targetScope, normalizedArgsHash, idempotencyKey, risk, Number(requiredApproval),
+      policyEpoch, createdAt);
+      emit('action.intent_created', intent, createdAt, { state: 'ready' });
+      return intent;
+    });
+  }
+
+  function refreshIntentPolicy({ intentId, args, policyEpoch, actor }) {
+    wholeNumber(policyEpoch, 'policyEpoch');
+    const argsJson = canonicalJson(args, 'args');
+    return write(() => {
+      const intent = requireIntent(intentId);
+      requireDispatchable(intent);
+      if (hash(argsJson) !== intent.normalizedArgsHash) fail('ACTION_ARGUMENTS_CHANGED', 'Refresh arguments do not match the saved intent');
+      const previousPolicyEpoch = intent.policyEpoch;
+      if (policyEpoch < previousPolicyEpoch) fail('ACTION_POLICY_EPOCH_STALE', 'Action policy epoch cannot move backwards');
+      const proposedIntent = Object.freeze({ ...intent, policyEpoch });
+      const at = now();
+      gate('refreshIntentPolicy', actor, intent, at, { proposedIntent, args: frozenJson(JSON.parse(argsJson)) });
+      if (policyEpoch === previousPolicyEpoch) return intent;
+
+      const revoked = all(`UPDATE main.ac_action_approvals SET revoked_at = ?
+        WHERE intent_id = ? AND policy_epoch < ? AND consumed_at IS NULL AND revoked_at IS NULL
+        RETURNING approval_id AS approvalId`, at, intentId, policyEpoch);
+      const invalidatedApprovalIds = Object.freeze(revoked.map(row => row.approvalId).sort());
+      run(`INSERT INTO main.ac_action_intent_policy_epochs
+        (intent_id, previous_policy_epoch, policy_epoch, refreshed_at, invalidated_approval_ids_json) VALUES (?, ?, ?, ?, ?)`,
+      intentId, previousPolicyEpoch, policyEpoch, at, JSON.stringify(invalidatedApprovalIds));
+      emit('action.intent_policy_refreshed', proposedIntent, at, { previousPolicyEpoch, policyEpoch, invalidatedApprovalIds });
+      return proposedIntent;
+    });
+  }
+
+  function requestApproval({ intentId, expiresAt, actor }) {
+    wholeNumber(expiresAt, 'expiresAt');
+    return write(() => {
+      const intent = requireIntent(intentId);
+      requireDispatchable(intent);
+      const at = now();
+      const active = get(`SELECT ${APPROVAL_FIELDS} FROM main.ac_action_approvals
+        WHERE intent_id = ? AND policy_epoch = ? AND expires_at > ? AND revoked_at IS NULL AND consumed_at IS NULL`,
+      intentId, intent.policyEpoch, at);
+      const approval = Object.freeze(active ? { ...active, state: approvalStatus(active, at) } : {
+        approvalId: randomUUID(), intentId, normalizedArgsHash: intent.normalizedArgsHash, policyEpoch: intent.policyEpoch,
+        requestedAt: at, expiresAt, approvedAt: null, revokedAt: null, consumedAt: null, state: 'pending',
+      });
+      gate('requestApproval', actor, intent, at, { approval });
+      if (active) return approval;
+      if (expiresAt <= at) fail('APPROVAL_EXPIRED', 'Approval expiry must be in the future');
+      run(`INSERT INTO main.ac_action_approvals
+        (approval_id, intent_id, normalized_args_hash, policy_epoch, requested_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)`,
+      approval.approvalId, intentId, intent.normalizedArgsHash, intent.policyEpoch, at, expiresAt);
+      emit('action.approval_requested', intent, at, { approvalId: approval.approvalId });
+      return approval;
+    });
+  }
+
+  function approve({ approvalId, actor }) {
+    return write(() => {
+      const at = now();
+      const approval = requireApproval(approvalId, at);
+      const intent = requireIntent(approval.intentId);
+      gate('approve', actor, intent, at, { approval });
+      if (approval.policyEpoch !== intent.policyEpoch) fail('APPROVAL_MISMATCH', 'Approval does not bind the current policy epoch');
+      if (approval.state === 'expired') fail('APPROVAL_EXPIRED', 'Approval has expired');
+      if (approval.state === 'approved') return approval;
+      if (approval.state !== 'pending') fail('APPROVAL_UNAVAILABLE', `Approval is ${approval.state}`);
+      requireDispatchable(intent);
+      run('UPDATE main.ac_action_approvals SET approved_at = ? WHERE approval_id = ?', at, approvalId);
+      emit('action.approval_granted', intent, at, { approvalId });
+      return requireApproval(approvalId, at);
+    });
+  }
+
+  function revokeApproval({ approvalId, actor }) {
+    return write(() => {
+      const at = now();
+      const approval = requireApproval(approvalId, at);
+      const intent = requireIntent(approval.intentId);
+      gate('revokeApproval', actor, intent, at, { approval });
+      if (approval.state === 'revoked') return approval;
+      if (approval.state === 'consumed') fail('APPROVAL_UNAVAILABLE', 'Approval has already been consumed');
+      run('UPDATE main.ac_action_approvals SET revoked_at = ? WHERE approval_id = ?', at, approvalId);
+      emit('action.approval_revoked', intent, at, { approvalId });
+      return requireApproval(approvalId, at);
+    });
+  }
+
+  function dispatch({ intentId, args, attemptId, fence, invocationId, adapterRequestId, providerRequestId, approvalId, actor }) {
+    text(attemptId, 'attemptId');
+    wholeNumber(fence, 'fence', 1);
+    text(invocationId, 'invocationId');
+    text(adapterRequestId, 'adapterRequestId');
+    providerRequestId = optionalText(providerRequestId, 'providerRequestId');
+    approvalId = optionalText(approvalId, 'approvalId');
+    const argsJson = canonicalJson(args, 'args');
+    return write(() => {
+      const intent = requireIntent(intentId);
+      requireDispatchable(intent);
+      if (hash(argsJson) !== intent.normalizedArgsHash) fail('ACTION_ARGUMENTS_CHANGED', 'Dispatch arguments do not match the saved intent');
+      const at = now();
+      const approval = approvalId === null ? null : requireApproval(approvalId, at);
+      if (intent.requiredApproval && !approval) fail('APPROVAL_REQUIRED', 'This action requires approval');
+      if (approval) {
+        if (approval.intentId !== intentId || approval.normalizedArgsHash !== intent.normalizedArgsHash || approval.policyEpoch !== intent.policyEpoch) {
+          fail('APPROVAL_MISMATCH', 'Approval does not bind this action and policy epoch');
+        }
+        if (approval.state === 'expired') fail('APPROVAL_EXPIRED', 'Approval has expired');
+        if (approval.state !== 'approved') fail('APPROVAL_UNAVAILABLE', `Approval is ${approval.state}`);
+      }
+      if (get('SELECT 1 FROM main.ac_action_dispatches WHERE intent_id = ? AND adapter_request_id = ?', intentId, adapterRequestId)) {
+        fail('DISPATCH_ALREADY_RECORDED', 'This adapter request was already recorded');
+      }
+      const args = frozenJson(JSON.parse(argsJson));
+      const claim = Object.freeze({ dispatchId: randomUUID(), intentId, attemptId, fence, invocationId, adapterRequestId,
+        providerRequestId, approvalId });
+      gate('dispatch', actor, intent, at, { approval, dispatch: claim, args });
+      const dispatchedAt = now();
+      if (approval?.expiresAt <= dispatchedAt) fail('APPROVAL_EXPIRED', 'Approval has expired');
+      run(`INSERT INTO main.ac_action_dispatches
+        (dispatch_id, intent_id, attempt_id, fence, invocation_id, adapter_request_id, provider_request_id, approval_id, dispatched_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      claim.dispatchId, intentId, attemptId, fence, invocationId, adapterRequestId, providerRequestId, approvalId, dispatchedAt);
+      if (approval) run('UPDATE main.ac_action_approvals SET consumed_at = ? WHERE approval_id = ?', dispatchedAt, approvalId);
+      emit('action.dispatched', intent, dispatchedAt, { dispatchId: claim.dispatchId, approvalId, attemptId, fence, state: 'unknown' });
+      return Object.freeze({ ...claim, dispatchedAt, idempotencyKey: intent.idempotencyKey, args });
+    });
+  }
+
+  function markUnknown({ dispatchId, actor }) {
+    const { intent, dispatch } = currentDispatch(dispatchId);
+    gate('markUnknown', actor, intent, now(), { dispatch });
+    if (dispatch.state !== 'unknown') fail('ACTION_STATE_CONFLICT', `Dispatch is already ${dispatch.state}`);
+    return dispatch;
+  }
+
+  function observe(operation, state, { dispatchId, providerOperationId, observedResult = null, evidenceRef, verificationMethod, errorClass, actor }) {
+    providerOperationId = optionalText(providerOperationId, 'providerOperationId');
+    text(evidenceRef, 'evidenceRef', 4096);
+    verificationMethod = optionalText(verificationMethod, 'verificationMethod');
+    errorClass = optionalText(errorClass, 'errorClass');
+    const resultJson = canonicalJson(observedResult, 'observedResult');
+    return write(() => {
+      const { intent, dispatch } = currentDispatch(dispatchId);
+      const at = now();
+      if (dispatch.providerOperationId && providerOperationId && dispatch.providerOperationId !== providerOperationId) {
+        fail('PROVIDER_OPERATION_MISMATCH', 'Evidence must identify the recorded provider operation');
+      }
+      const row = { state, providerOperationId: dispatch.providerOperationId ?? providerOperationId,
+        evidenceRef, verificationMethod, errorClass, resultJson, observedAt: at };
+      const observation = observationView(row);
+      gate(operation, actor, intent, at, { dispatch, observation });
+      const previous = latestObservation(dispatchId);
+      if (previous?.state === state && Object.keys(row).every(key => key === 'observedAt' || row[key] === previous[key])) {
+        return dispatch;
+      }
+      const allowed = operation === 'resolvePostExecution' ? INCOMPLETE_STATES.has(dispatch.state)
+        : dispatch.state === 'unknown' || (dispatch.state === 'pending' && state !== 'pending');
+      if (!allowed) fail('ACTION_STATE_CONFLICT', `Cannot record ${state} from ${dispatch.state}`);
+      if (state === 'pending' && row.providerOperationId === null) {
+        fail('INVALID_ACTION_INPUT', 'Receipt requires providerOperationId');
+      }
+      requireTrustedDecision(verifyEvidence, { operation, actor, intent, dispatch, observation, now: at }, 'ACTION_EVIDENCE_UNVERIFIED');
+      run(`INSERT INTO main.ac_action_observations (dispatch_id, state, provider_operation_id, observed_result_json,
+        evidence_ref, verification_method, error_class, observed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      dispatchId, state, row.providerOperationId, resultJson, evidenceRef, verificationMethod, errorClass, at);
+      emit(operation === 'recordReceipt' ? 'action.receipt_recorded' : operation === 'recordResult' ? 'action.result_recorded' : 'action.resolved',
+        intent, at, { dispatchId, state, providerOperationId: row.providerOperationId });
+      return getDispatch(dispatchId);
+    });
+  }
+
+  function recoveryBlockers(taskId) {
+    text(taskId, 'taskId');
+    const rows = all(`SELECT i.intent_id AS intentId, i.project_id AS projectId, i.task_id AS taskId,
+        i.idempotency_key AS idempotencyKey, d.dispatch_id AS dispatchId, d.attempt_id AS attemptId, d.fence,
+        d.invocation_id AS invocationId, d.adapter_request_id AS adapterRequestId, d.provider_request_id AS providerRequestId,
+        o.provider_operation_id AS providerOperationId, o.evidence_ref AS evidenceRef, COALESCE(o.state, 'unknown') AS state
+      FROM main.ac_action_intents AS i
+      JOIN main.ac_action_dispatches AS d ON d.dispatch_seq = (
+        SELECT MAX(recent.dispatch_seq) FROM main.ac_action_dispatches AS recent WHERE recent.intent_id = i.intent_id)
+      LEFT JOIN main.ac_action_observations AS o ON o.observation_seq = (
+        SELECT MAX(recent.observation_seq) FROM main.ac_action_observations AS recent WHERE recent.dispatch_id = d.dispatch_id)
+      WHERE i.task_id = ? AND COALESCE(o.state, 'unknown') IN ('unknown', 'pending', 'partial', 'postexecution_failed')
+      ORDER BY d.dispatch_seq`, taskId);
+    return Object.freeze(rows.map(row => Object.freeze({ ...row })));
+  }
+
+  return Object.freeze({
+    createIntent, findIntent, getIntent, refreshIntentPolicy, getDispatch, requestApproval, approve, revokeApproval,
+    dispatch, markUnknown, recoveryBlockers,
+    getApproval: approvalId => readApproval(approvalId, now()),
+    listApprovals: intentId => {
+      const at = now();
+      const rows = all(`SELECT ${APPROVAL_FIELDS} FROM main.ac_action_approvals
+        WHERE intent_id = ? ORDER BY requested_at, approval_id`, text(intentId, 'intentId'));
+      return Object.freeze(rows.map(row => Object.freeze({ ...row, state: approvalStatus(row, at) })));
+    },
+    recordReceipt: input => observe('recordReceipt', 'pending', input),
+    recordResult(input) {
+      if (!RESULT_STATES.has(input.outcome)) fail('INVALID_ACTION_INPUT', 'Invalid action result outcome');
+      return observe('recordResult', input.outcome, input);
+    },
+    resolvePostExecution: input => observe('resolvePostExecution', 'resolved', input),
+  });
+}
