@@ -1,8 +1,17 @@
-const expectedRefusals = new Set(['CONFLICT', 'STATE', 'DENIED', 'GATE', 'STOPPED', 'ATTEMPT_CONFIG']);
+const expectedRefusals = new Set(['CONFLICT', 'STATE', 'DENIED', 'GATE', 'STOPPED', 'ATTEMPT_CONFIG', 'QUOTA_PAUSED']);
+
+export function isRouteAdmitted(admitRoute, request) {
+  if (!admitRoute) return request.route.quotaRouteId === undefined;
+  const decision = admitRoute(request);
+  if (decision instanceof Promise) decision.catch(() => {});
+  return decision === true;
+}
 
 /** A trusted host calls tick when ready to start work. A tick never starts a model by itself. */
-export function createTaskScheduler(tasks, { resolveRoute } = {}) {
-  if (typeof resolveRoute !== 'function') throw new TypeError('A trusted runtime route resolver is required');
+export function createTaskScheduler(tasks, { resolveRoute, admitRoute } = {}) {
+  if (typeof resolveRoute !== 'function' || (admitRoute !== undefined && typeof admitRoute !== 'function')) {
+    throw new TypeError('A trusted runtime route resolver and optional admission hook are required');
+  }
   return Object.freeze({
     tick(actor, { projectId, limit = 10, offset = 0, leaseLimit = 1 }) {
       if (!Number.isInteger(leaseLimit) || leaseLimit < 1 || leaseLimit > 20) throw new RangeError('Invalid lease limit');
@@ -22,6 +31,10 @@ export function createTaskScheduler(tasks, { resolveRoute } = {}) {
           if (!route || typeof route.then === 'function') {
             if (route instanceof Promise) route.catch(() => {});
             deferred.push({ taskId, reason: 'route_unavailable' });
+            continue;
+          }
+          if (!isRouteAdmitted(admitRoute, { actor, task, route })) {
+            deferred.push({ taskId, reason: 'quota_paused' });
             continue;
           }
           const { runtimeId, adapterVersion, presetId, roleId, leaseMs } = route;

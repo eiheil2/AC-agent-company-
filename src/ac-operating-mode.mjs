@@ -3,6 +3,7 @@ const readActions = new Map([
   ['tasks', new Set(['read', 'events', 'context_execution', 'execution_checkpoint', 'attempt_unknown', 'emergency_stop', 'clear_emergency_stop'])],
   ['actions', new Set(['markUnknown', 'recordReceipt', 'recordResult', 'resolvePostExecution'])],
   ['action_reconciliation', new Set(['list'])],
+  ['provider_quota', new Set(['read', 'record'])],
   ['evidence', new Set(['read', 'reattest', 'record'])],
   ['usage', new Set(['getReport', 'checkBudget', 'recordUsage'])],
   ['workspaces', new Set(['getHead', 'getCommit', 'getPatch', 'getVerification', 'readFile', 'readMergeFile'])],

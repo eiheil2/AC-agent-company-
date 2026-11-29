@@ -29,6 +29,8 @@ import { createActionReconciler } from './ac-action-reconciliation.mjs';
 import { createTaskQuarantine } from './ac-task-quarantine.mjs';
 import { createAccountAuth } from './ac-account-auth.mjs';
 import { createArtifactLinkService } from './ac-artifact-links.mjs';
+import { createProviderQuotaService } from './ac-provider-quota.mjs';
+import { createBackupSetService } from './ac-backup-set.mjs';
 
 /** Compose the AC services on one database owned by the trusted local host. */
 export function createCompanyControl(db, {
@@ -37,6 +39,7 @@ export function createCompanyControl(db, {
   verifyActionEvidence,
   verifyActionApprovalStepUp = () => false,
   actionReconciliation,
+  providerQuota,
   verifySecurityIncident = () => false,
   verifySkillEvidence = () => false,
   verifyUsage = () => false,
@@ -221,6 +224,11 @@ export function createCompanyControl(db, {
     verify: verifySecurityIncident,
     onChange: request => tasks.applyTaskQuarantine(request),
   });
+  const quota = createProviderQuotaService(db, {
+    ...providerQuota,
+    clock,
+    authorize: request => allow('provider_quota', request),
+  });
   const actions = createActionService(db, {
     clock,
     authorize(request) {
@@ -231,6 +239,9 @@ export function createCompanyControl(db, {
         !actor?.agentId || !tasks.verifyLiveAttempt({ taskId: intent.taskId, attemptId: dispatch.attemptId,
           agentId: actor.agentId, fence: dispatch.fence, requireRunning: true }))) return false;
       if (!allow('actions', request)) return false;
+      if (operation === 'dispatch' && request.args?.quotaRouteId !== undefined) {
+        quota.assertAvailable(actor, { projectId: intent.projectId, routeId: request.args.quotaRouteId });
+      }
       if (operation === 'approve' && request.approval.state === 'pending' &&
           (task.risk_level === 'elevated' || intent.risk === 'elevated') && verifyActionApprovalStepUp(request) !== true) return false;
       if (operation === 'dispatch' && estimateActionBudget) {
@@ -419,6 +430,9 @@ export function createCompanyControl(db, {
   }) : null;
   const runtime = runtimeInvocation ? createRuntimeInvocationService({ tasks, actions }, {
     ...runtimeInvocation,
+    admitQuota(request) {
+      return quota.assertAvailable(request.actor, request).allowed;
+    },
     async resolveAdapter(binding) {
       const configured = await runtimeInvocation.resolveAdapter(binding);
       const attempt = tasks.liveAttempt(binding);
@@ -453,7 +467,7 @@ export function createCompanyControl(db, {
     };
   }
   return Object.freeze({
-    tasks, actions, reconciliation, security: quarantine, workspaces, usage, console, evidence, meetings, releases, runtimeProfiles, contextUsage, contextSelection,
+    tasks, actions, reconciliation, quota, security: quarantine, workspaces, usage, console, evidence, meetings, releases, runtimeProfiles, contextUsage, contextSelection,
     providerDeletes, devices, runtime, memory, memoryConsolidation: consolidation,
     memoryProjections: withMemoryAuthority(projections), memoryDeletion: withMemoryAuthority(impact),
     artifactLinks: withMemoryAuthority(downloads),
@@ -499,6 +513,7 @@ export function createManagedCompany(db, {
   accountAuth,
   artifactLinks,
   decommission,
+  backupSet,
   ...services
 } = {}) {
   assertWritableControlDatabase(db);
@@ -533,5 +548,19 @@ export function createManagedCompany(db, {
       authorize: request => (!request.actor || policy.isHumanAdmin(request.actor)) && deviceAuth.authorize?.(request) === true,
     },
   });
-  return Object.freeze({ policy, control, accounts });
+  const backupSets = backupSet ? createBackupSetService({
+    ...backupSet,
+    memoryStore: services.memoryStore,
+    clock,
+    authorize: request => policy.isHumanAdmin(request.actor) &&
+      (backupSet.authorize === undefined || backupSet.authorize(request) === true),
+    withMaintenance: typeof backupSet.withMaintenance === 'function' ? (request, capture) =>
+      backupSet.withMaintenance(request, () => {
+        if (control.operating.current(request.actor).mode !== 'maintenance') {
+          throw Object.assign(new Error('Joint backup requires maintenance mode'), { code: 'BACKUP_SET_MAINTENANCE' });
+        }
+        capture();
+      }) : undefined,
+  }) : null;
+  return Object.freeze({ policy, control, accounts, backupSets });
 }

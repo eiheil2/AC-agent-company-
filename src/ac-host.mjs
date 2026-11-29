@@ -1,5 +1,5 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import { createTaskScheduler } from './ac-scheduler.mjs';
+import { createTaskScheduler, isRouteAdmitted } from './ac-scheduler.mjs';
 
 const staleCodes = new Set(['DENIED', 'STALE_ATTEMPT', 'CONFLICT', 'STATE', 'STOPPED']);
 
@@ -9,7 +9,7 @@ function bound(value, label, min, max) {
 }
 
 /** Trusted local process runner. Each admitted host operation receives an exact live task lease. */
-export function createCompanyHost({ tasks, resolveRoute, bindWorker, executeTask, resumeTask, observe = () => {},
+export function createCompanyHost({ tasks, resolveRoute, admitRoute, bindWorker, executeTask, resumeTask, observe = () => {},
   heartbeatMs = 1000, renewLeaseMs, maxExecutionMs = 60_000, pollMs = 1000 } = {}) {
   for (const callback of [resolveRoute, bindWorker, executeTask, observe]) {
     if (typeof callback !== 'function') throw new TypeError('Host callbacks must be functions');
@@ -19,7 +19,7 @@ export function createCompanyHost({ tasks, resolveRoute, bindWorker, executeTask
   if (renewLeaseMs !== undefined) bound(renewLeaseMs, 'lease renewal', heartbeatMs * 2, 3_600_000);
   bound(maxExecutionMs, 'execution timeout', 100, 3_600_000);
   bound(pollMs, 'poll interval', 100, 60_000);
-  const scheduler = createTaskScheduler(tasks, { resolveRoute });
+  const scheduler = createTaskScheduler(tasks, { resolveRoute, admitRoute });
   let running = false;
   let unfinished;
 
@@ -122,6 +122,9 @@ export function createCompanyHost({ tasks, resolveRoute, bindWorker, executeTask
         if (!route || typeof route.then === 'function') {
           if (route instanceof Promise) route.catch(() => {});
           throw Object.assign(new Error('Recovery route is unavailable'), { code: 'ATTEMPT_CONFIG' });
+        }
+        if (!isRouteAdmitted(admitRoute, { actor, task, route, nextAgentId, recovery: true })) {
+          throw Object.assign(new Error('The configured route is unavailable for recovery'), { code: 'QUOTA_PAUSED' });
         }
         const { runtimeId, adapterVersion, presetId, roleId, leaseMs } = route;
         const result = tasks.lease(actor, { taskId, expectedRevision, nextAgentId, runtimeId, adapterVersion, presetId, roleId, leaseMs });

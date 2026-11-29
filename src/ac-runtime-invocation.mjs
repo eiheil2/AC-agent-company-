@@ -7,8 +7,9 @@ const text = (value, name, max = 128) => {
 };
 
 /** Persist an exact text invocation before entering the adapter. Reconciliation owns ambiguous returns. */
-export function createRuntimeInvocationService(control, { resolveAdapter, attestReceipt, getPolicyEpoch } = {}) {
-  if ([resolveAdapter, attestReceipt, getPolicyEpoch].some(hook => typeof hook !== 'function')) {
+export function createRuntimeInvocationService(control, { resolveAdapter, attestReceipt, getPolicyEpoch, admitQuota } = {}) {
+  if ([resolveAdapter, attestReceipt, getPolicyEpoch].some(hook => typeof hook !== 'function') ||
+      (admitQuota !== undefined && typeof admitQuota !== 'function')) {
     throw new TypeError('Runtime invocation requires route, receipt and policy authorities');
   }
   const { actions, tasks } = control;
@@ -37,7 +38,12 @@ export function createRuntimeInvocationService(control, { resolveAdapter, attest
     if (!lease || lease.runtime_id !== runtimeId || lease.adapter_version !== adapterVersion) {
       fail('STALE_ATTEMPT', 'Runtime route does not match the current lease');
     }
-    const args = Object.freeze({ provider, model, runtimeId, adapterVersion, requestHash: hash(prompt) });
+    const quotaRouteId = route.quotaRouteId === undefined ? undefined : text(route.quotaRouteId, 'quota route ID', 160);
+    if (quotaRouteId !== undefined && admitQuota?.({ actor, projectId: task.project_id, routeId: quotaRouteId }) !== true) {
+      fail('QUOTA_PAUSED', 'The configured quota route is unavailable');
+    }
+    const args = Object.freeze({ provider, model, runtimeId, adapterVersion, requestHash: hash(prompt),
+      ...(quotaRouteId === undefined ? {} : { quotaRouteId }) });
     const logicalAction = `runtime.text:${step}`;
     const targetScope = `runtime:${provider}:${model}`;
     const intent = actions.createIntent({ projectId: task.project_id, taskId, logicalAction, targetScope, args,
