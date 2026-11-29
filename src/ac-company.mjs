@@ -23,6 +23,8 @@ import { createBackupReplicaService } from './ac-backup-replicas.mjs';
 import { createOperatingModeService } from './ac-operating-mode.mjs';
 import { createDecommissionService } from './ac-decommission.mjs';
 import { createDeletionImpactService } from './ac-deletion-impact.mjs';
+import { createConsolidationBridge } from './ac-consolidation.mjs';
+import { createMemoryProjectionService } from './ac-memory-projection.mjs';
 
 /** Compose the AC services on one database owned by the trusted local host. */
 export function createCompanyControl(db, {
@@ -334,23 +336,32 @@ export function createCompanyControl(db, {
   const memory = memoryStore ? createTaskMemoryBridge(db, { tasks, store: memoryStore,
     authorize: request => allow('memory', request),
   }) : null;
+  function memoryAuthority(domain, request) {
+    const { actor } = request;
+    const taskId = actor?.task_id;
+    if (!taskId) return false;
+    const task = db.prepare('SELECT project_id,memory_mode FROM ac_task WHERE task_id=?').get(taskId);
+    const memoryTask = memoryStore.db.prepare('SELECT project_id,mode FROM task_policies WHERE task_id=?').get(taskId);
+    if (!task || !memoryTask || task.project_id !== memoryTask.project_id || task.memory_mode !== memoryTask.mode ||
+        task.memory_mode === 'no_memory' || (request.projectId && request.projectId !== task.project_id)) return false;
+    if (actor.attemptId && !tasks.verifyLiveAttempt({ taskId, attemptId: actor.attemptId,
+      fence: actor.fence, agentId: actor.principal_id, requireRunning: true })) return false;
+    return allow(domain, { ...request, projectId: task.project_id, taskId });
+  }
+  const consolidation = memoryStore ? createConsolidationBridge(db, { tasks, store: memoryStore,
+    authorize: request => memoryAuthority('memory_consolidation', request),
+  }) : null;
+  const projections = memoryStore ? createMemoryProjectionService(memoryStore, {
+    authorize: request => memoryAuthority('memory_projection', request),
+  }) : null;
   const impact = deletionImpact && memoryStore ? createDeletionImpactService(memoryStore, {
     verifyExternalInventory: deletionImpact.verifyExternalInventory,
-    authorize(request) {
-      const taskId = request.actor?.task_id;
-      if (!taskId) return false;
-      const task = db.prepare('SELECT project_id,memory_mode FROM ac_task WHERE task_id=?').get(taskId);
-      const memoryTask = memoryStore.db.prepare('SELECT project_id,mode FROM task_policies WHERE task_id=?').get(taskId);
-      if (!task || !memoryTask || task.project_id !== memoryTask.project_id || task.memory_mode !== memoryTask.mode) return false;
-      if (request.actor.attemptId && !tasks.verifyLiveAttempt({ taskId, attemptId: request.actor.attemptId,
-        fence: request.actor.fence, agentId: request.actor.principal_id, requireRunning: true })) return false;
-      return allow('deletion_impact', { ...request, projectId: task.project_id, taskId }) &&
-        (request.action !== 'inspect_related_counts' || deletionImpact.authorizeRelated?.(request) === true);
-    },
+    authorize: request => memoryAuthority('deletion_impact', request) &&
+      (request.action !== 'inspect_related_counts' || deletionImpact.authorizeRelated?.(request) === true),
   }) : null;
-  const memoryDeletion = impact ? Object.freeze(Object.fromEntries(Object.entries(impact).map(([name, operation]) => [name, (actor, args) => {
+  const withMemoryAuthority = service => service ? Object.freeze(Object.fromEntries(Object.entries(service).map(([name, operation]) => [name, (actor, args) => {
     requireActor(actor);
-    if (db.isTransaction) throw Object.assign(new Error('Deletion requires a committed control policy baseline'), { code: 'STATE' });
+    if (db.isTransaction) throw Object.assign(new Error('Memory operation requires a committed control policy baseline'), { code: 'STATE' });
     db.exec('BEGIN IMMEDIATE');
     try {
       const result = operation(actor, args);
@@ -404,7 +415,9 @@ export function createCompanyControl(db, {
   }
   return Object.freeze({
     tasks, actions, workspaces, usage, console, evidence, meetings, releases, runtimeProfiles, contextUsage, contextSelection,
-    providerDeletes, devices, runtime, memory, memoryDeletion, agents, replicas, operating, decommission: teardown,
+    providerDeletes, devices, runtime, memory, memoryConsolidation: consolidation,
+    memoryProjections: withMemoryAuthority(projections), memoryDeletion: withMemoryAuthority(impact),
+    agents, replicas, operating, decommission: teardown,
     skills: checked(skills), collaboration: checked(collaboration, ({ principal_id, task_id }) => ({ principal_id, task_id })),
     presets: Object.freeze(presetOperations),
     bindContextVerifier(actor, { taskId, attemptId, fence }) {

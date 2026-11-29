@@ -74,7 +74,9 @@ export class MemoryStore {
     if(!columns.some(c=>c.name==='memory_type'))this.db.exec("ALTER TABLE memory_record ADD COLUMN memory_type TEXT NOT NULL DEFAULT 'fact'");
     if(!this.db.prepare('PRAGMA table_info(memory_revision)').all().some(c=>c.name==='run_id'))this.db.exec('ALTER TABLE memory_revision ADD COLUMN run_id TEXT');
     if(!this.db.prepare('PRAGMA table_info(consolidation_run)').all().some(c=>c.name==='request_hash'))this.db.exec("ALTER TABLE consolidation_run ADD COLUMN request_hash TEXT NOT NULL DEFAULT ''");
-    if(!this.db.prepare('PRAGMA table_info(consolidation_run)').all().some(c=>c.name==='candidate_request_hash'))this.db.exec("ALTER TABLE consolidation_run ADD COLUMN candidate_request_hash TEXT");
+    const consolidationColumns = new Set(this.db.prepare('PRAGMA table_info(consolidation_run)').all().map(column => column.name));
+    if (!consolidationColumns.has('candidate_request_hash')) this.db.exec('ALTER TABLE consolidation_run ADD COLUMN candidate_request_hash TEXT');
+    if (!consolidationColumns.has('approval_task_id')) this.db.exec('ALTER TABLE consolidation_run ADD COLUMN approval_task_id TEXT');
     if(!this.db.prepare('PRAGMA table_info(memory_revision)').all().some(c=>c.name==='evolution_group_id'))this.db.exec('ALTER TABLE memory_revision ADD COLUMN evolution_group_id TEXT');
     this.db.exec(`CREATE TABLE IF NOT EXISTS memory_evolution_group(group_id TEXT PRIMARY KEY,old_memory_id TEXT NOT NULL,new_memory_id TEXT NOT NULL,old_candidate_revision INTEGER NOT NULL,new_candidate_revision INTEGER NOT NULL,old_expected_revision INTEGER NOT NULL,new_expected_revision INTEGER NOT NULL,transition_at TEXT NOT NULL,created_by TEXT NOT NULL,state TEXT NOT NULL,created_at TEXT NOT NULL);`);
     this.db.exec('CREATE INDEX IF NOT EXISTS memory_evolution_old ON memory_evolution_group(old_memory_id,state); CREATE INDEX IF NOT EXISTS memory_evolution_new ON memory_evolution_group(new_memory_id,state);');
@@ -783,6 +785,7 @@ export class MemoryStore {
   prepareConsolidation(actor,args) {
     this.policy(actor,'review',args.scope_key);text(args.idempotency_key,'idempotency_key');
     return this.transaction(()=>{
+      this.policy(actor, 'review', args.scope_key);
       const old=this.db.prepare('SELECT * FROM consolidation_run WHERE created_by=? AND idempotency_key=?').get(actor.principal_id,args.idempotency_key);if(old){if(old.request_hash!==hash(args))fail('IDEMPOTENCY_CONFLICT','run key has different request');return {...old,dependencies:json(old.dependencies),candidate_ids:json(old.candidate_ids)};}
       const active=this.db.prepare('SELECT r.* FROM writer_fence f JOIN consolidation_run r ON r.run_id=f.run_id WHERE f.scope_key=?').get(args.scope_key);
       if(active&&active.lease_until>this.now()&&!['published','stale','aborted','no_op'].includes(active.state))fail('LEASE_BUSY','another live consolidation writer owns this scope');
@@ -808,12 +811,35 @@ export class MemoryStore {
     this.db.prepare("UPDATE consolidation_run SET state='stale' WHERE run_id=? AND state!='published'").run(runId);
     this.db.prepare("UPDATE memory_revision SET revision_state='stale' WHERE run_id=? AND revision_state='candidate'").run(runId);
   }
-  runStep(actor,args,fn) {
-    try{return this.transaction(()=>{const run=this.checkFence(args.run_id,args.fencing_token);this.policy(actor,'review',run.scope_key);return fn(run);});}
-    catch(error){if(['FENCED','SOURCE_STALE','VERSION_CONFLICT','NOT_FOUND'].includes(error.code)){this.transaction(()=>this.markRunStale(args.run_id));}throw error;}
+  runStep(actor, args, phase, fn) {
+    let confirmedStale = false;
+    try {
+      return this.transaction(() => {
+        const stored = this.db.prepare('SELECT * FROM consolidation_run WHERE run_id=?').get(args.run_id);
+        if (!stored || stored.fencing_token !== args.fencing_token) fail('FENCED', 'Consolidation token does not match');
+        this.policy(actor, 'review', stored.scope_key);
+        if (phase === 'write' && stored.created_by !== actor.principal_id) fail('DENIED', 'Run writer required');
+        if (phase === 'approve' && stored.created_by === actor.principal_id) fail('SELF_REVIEW', 'Independent consolidation approver required');
+        if (phase === 'publish' && ![stored.created_by, stored.approval_id].includes(actor.principal_id)) {
+          fail('DENIED', 'Run writer or approver required');
+        }
+        let run;
+        try {
+          run = this.checkFence(stored.run_id, stored.fencing_token);
+        } catch (error) {
+          confirmedStale = ['FENCED', 'SOURCE_STALE'].includes(error.code) &&
+            !['published', 'aborted', 'no_op'].includes(stored.state);
+          throw error;
+        }
+        return fn(run);
+      });
+    } catch (error) {
+      if (confirmedStale) this.transaction(() => this.markRunStale(args.run_id));
+      throw error;
+    }
   }
   validateConsolidation(actor,args) {
-    return this.runStep(actor,args,run=>{
+    return this.runStep(actor,args,'write',run=>{
       if(run.created_by!==actor.principal_id)fail('DENIED','run writer required');
       if(!['prepared','validated'].includes(run.state))fail('INVALID_STATE','prepare run required');
       if(args.no_op_reason){this.db.prepare("UPDATE consolidation_run SET state='no_op',no_op_reason=? WHERE run_id=?").run(text(args.no_op_reason,'no_op_reason'),run.run_id);this.audit(actor,'consolidation_no_op',run.run_id,args.no_op_reason);return {run_id:run.run_id,state:'no_op'};}
@@ -821,7 +847,7 @@ export class MemoryStore {
     });
   }
   commitConsolidationCandidate(actor,args) {
-    return this.runStep(actor,args,run=>{
+    return this.runStep(actor,args,'write',run=>{
       if(run.created_by!==actor.principal_id)fail('DENIED','run writer required');
       if(run.state==='candidate_committed'){if(run.candidate_request_hash!==hash(args.candidates))fail('IDEMPOTENCY_CONFLICT','candidate commit differs from original request');return {run_id:run.run_id,state:run.state,candidate_ids:json(run.candidate_ids)};}
       if(run.state!=='validated')fail('INVALID_STATE','validated run required');
@@ -835,30 +861,41 @@ export class MemoryStore {
     });
   }
   approveConsolidation(actor,args) {
-    return this.runStep(actor,args,run=>{
+    return this.runStep(actor,args,'approve',run=>{
       if(run.created_by===actor.principal_id)fail('SELF_REVIEW','independent consolidation approver required');
-      if(run.state==='approved')return {run_id:run.run_id,state:'approved'};
-      if(run.state!=='candidate_committed')fail('INVALID_STATE','committed candidates required');
+      if(run.state==='approved' && run.approval_task_id) {
+        if (run.approval_id !== actor.principal_id || run.approval_task_id !== actor.task_id) fail('DENIED', 'Run already has an independent approver');
+        return {run_id:run.run_id,state:'approved'};
+      }
+      if(!['candidate_committed','approved'].includes(run.state))fail('INVALID_STATE','committed candidates required');
       for(const ref of json(run.candidate_ids)){
         const record=this.authorize(actor,this.db.prepare('SELECT * FROM memory_record WHERE memory_id=?').get(ref.memory_id),'review');
         const rev=this.decodeRevision(this.db.prepare('SELECT * FROM memory_revision WHERE memory_id=? AND revision_no=?').get(ref.memory_id,ref.revision));
         if(!rev||rev.revision_state!=='candidate'||record.head_revision!==null&&record.head_revision!==rev.expected_revision)fail('SOURCE_STALE','candidate base changed');this.verifySources(actor,rev.source_refs,new Set([record.memory_id]));
       }
-      this.db.prepare("UPDATE consolidation_run SET state='approved',approval_id=? WHERE run_id=?").run(actor.principal_id,run.run_id);this.audit(actor,'consolidation_approved',run.run_id,text(args.reason,'reason'));return {run_id:run.run_id,state:'approved'};
+      this.db.prepare("UPDATE consolidation_run SET state='approved',approval_id=?,approval_task_id=? WHERE run_id=?")
+        .run(actor.principal_id, actor.task_id, run.run_id);
+      this.audit(actor,'consolidation_approved',run.run_id,text(args.reason,'reason'));
+      return {run_id:run.run_id,state:'approved'};
     });
   }
   publishConsolidation(actor,args) {
     const completed=this.db.prepare("SELECT * FROM consolidation_run WHERE run_id=? AND state='published'").get(args.run_id);
     if(completed){this.policy(actor,'review',completed.scope_key);if(![completed.created_by,completed.approval_id].includes(actor.principal_id))fail('DENIED','run writer or approver required');return {run_id:completed.run_id,state:'published',candidate_ids:json(completed.candidate_ids)};}
-    return this.runStep(actor,args,run=>{
-      if(![run.created_by,run.approval_id].includes(actor.principal_id))fail('DENIED','run writer or approver required');
+    return this.runStep(actor,args,'publish',run=>{
       if(run.state==='published')return {run_id:run.run_id,state:'published',candidate_ids:json(run.candidate_ids)};
-      if(run.state!=='approved')fail('INVALID_STATE','independent approval required');
+      if(run.state!=='approved'||!run.approval_task_id)fail('INVALID_STATE','current independent approval required');
+      const approver = { principal_id: run.approval_id, task_id: run.approval_task_id };
+      this.policy(approver, 'review', run.scope_key);
       const published=[];
       for(const ref of json(run.candidate_ids)){
-        const record=this.authorize(actor,this.db.prepare('SELECT * FROM memory_record WHERE memory_id=?').get(ref.memory_id),'review');
+        const raw = this.db.prepare('SELECT * FROM memory_record WHERE memory_id=?').get(ref.memory_id);
+        const record=this.authorize(actor,raw,'review');
+        this.authorize(approver, raw, 'review');
         const rev=this.decodeRevision(this.db.prepare('SELECT * FROM memory_revision WHERE memory_id=? AND revision_no=?').get(ref.memory_id,ref.revision));
-        if(rev.revision_state!=='candidate')fail('INVALID_STATE','candidate required');published.push(this.publishCandidate(actor,record,rev,args.reason??'approved consolidation publication',run.run_id,args.fencing_token));
+        if(!rev || rev.revision_state!=='candidate')fail('INVALID_STATE','candidate required');
+        this.verifySources(approver, rev.source_refs, new Set([record.memory_id]));
+        published.push(this.publishCandidate(actor,record,rev,args.reason??'approved consolidation publication',run.run_id,args.fencing_token));
       }
       this.db.prepare("UPDATE consolidation_run SET state='published',finished_at_ms=? WHERE run_id=?").run(Date.parse(this.now()),run.run_id);this.audit(actor,'consolidation_published',run.run_id,args.reason??'published',{candidate_ids:json(run.candidate_ids)});return {run_id:run.run_id,state:'published',published};
     });
@@ -868,7 +905,14 @@ export class MemoryStore {
     const epoch=Number(this.db.prepare("SELECT value FROM meta WHERE key='restore_epoch'").get().value);
     if(!run||!fence||run.fencing_token!==token||fence.token!==token||fence.run_id!==runId||run.restore_epoch!==epoch||run.lease_until<=this.now()||['stale','aborted','no_op'].includes(run.state))fail('FENCED','expired consolidation writer');
     for(const dep of json(run.dependencies)) {
-      if(dep.memory_id){const record=this.db.prepare('SELECT * FROM memory_record WHERE memory_id=?').get(dep.memory_id);if(!record||record.head_revision!==dep.expected_revision||record.acl_epoch!==dep.acl_epoch||['pending_delete','delete_pending_review','purging','destroyed','source_invalidated'].includes(record.state))fail('SOURCE_STALE','consolidation dependency changed');}
+      if (dep.memory_id) {
+        const record = this.db.prepare('SELECT * FROM memory_record WHERE memory_id=?').get(dep.memory_id);
+        const revision = this.db.prepare('SELECT content_hash,revision_state FROM memory_revision WHERE memory_id=? AND revision_no=?')
+          .get(dep.memory_id, dep.expected_revision);
+        if (!record || record.head_revision !== dep.expected_revision || record.acl_epoch !== dep.acl_epoch ||
+            record.state !== 'active' || record.needs_revalidation || !revision || revision.revision_state !== 'published' ||
+            revision.content_hash !== dep.source_hash) fail('SOURCE_STALE', 'Consolidation dependency changed');
+      }
       if(dep.acl_epoch!=null&&dep.global_epoch&&dep.acl_epoch!==this.epoch())fail('SOURCE_STALE','authorization changed');
     }
     return run;

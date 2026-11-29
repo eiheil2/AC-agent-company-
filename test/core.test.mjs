@@ -87,6 +87,20 @@ test('expired workers and dependency drift cannot commit or publish',t=>{
  let time='2026-01-01T00:00:00.000Z';const {s,a,b}=fixture(t,{clock:()=>time});const source=publish(s,a,b);const run=s.prepareConsolidation(a,{scope_key:'project:p',idempotency_key:'run',dependencies:[{memory_id:source.memory_id}],lease_ms:1000});s.validateConsolidation(a,run);time='2026-01-01T00:00:02.000Z';throwsCode(()=>s.commitConsolidationCandidate(a,{...run,candidates:[{title:'late',content:'late'}]}),'FENCED');assert.equal(s.db.prepare('SELECT state FROM consolidation_run WHERE run_id=?').get(run.run_id).state,'stale');
  const next=s.prepareConsolidation(a,{scope_key:'project:p',idempotency_key:'run2',dependencies:[{memory_id:source.memory_id}]});s.validateConsolidation(a,next);s.commitConsolidationCandidate(a,{...next,candidates:[{title:'stale candidate',content:'old evidence'}]});s.approveConsolidation(b,{...next,reason:'review'});s.requestDelete(a,{memory_id:source.memory_id,idempotency_key:'delete-source',reason:'withdraw'});throwsCode(()=>s.publishConsolidation(a,next),'SOURCE_STALE');assert.equal(s.recall(a).results.length,0);
 });
+test('an invalid consolidation fence cannot invalidate the live owner or its candidates', t => {
+  const { s, a, b } = fixture(t);
+  const run = s.prepareConsolidation(a, { scope_key: 'project:p', idempotency_key: 'fence-safe' });
+  s.validateConsolidation(a, run);
+  const committed = s.commitConsolidationCandidate(a, { ...run, candidates: [{ title: 'Trial', content: 'Candidate revision' }] });
+  const wrongFence = { ...run, fencing_token: run.fencing_token + 1, reason: 'Misaddressed check' };
+  throwsCode(() => s.approveConsolidation(b, wrongFence), 'FENCED');
+  throwsCode(() => s.validateConsolidation(b, run), 'DENIED');
+  assert.equal(s.db.prepare('SELECT state FROM consolidation_run WHERE run_id=?').get(run.run_id).state, 'candidate_committed');
+  const candidate = committed.candidate_ids[0];
+  assert.equal(s.get(a, { ...candidate, include_candidate: true }).revision_state, 'candidate');
+  assert.equal(s.approveConsolidation(b, { ...run, reason: 'Exact independent review' }).state, 'approved');
+  assert.equal(s.publishConsolidation(a, run).state, 'published');
+});
 test('consolidation no-op is legitimate and same-key different prepare is refused',t=>{
  const {s,a}=fixture(t);const run=s.prepareConsolidation(a,{scope_key:'project:p',idempotency_key:'noop'});assert.equal(s.validateConsolidation(a,{...run,no_op_reason:'no new evidence'}).state,'no_op');throwsCode(()=>s.prepareConsolidation(a,{scope_key:'project:p',idempotency_key:'noop',lease_ms:2000}),'IDEMPOTENCY_CONFLICT');
 });
