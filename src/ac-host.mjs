@@ -9,11 +9,12 @@ function bound(value, label, min, max) {
 }
 
 /** Trusted local process runner. Each admitted host operation receives an exact live task lease. */
-export function createCompanyHost({ tasks, resolveRoute, bindWorker, executeTask, observe = () => {},
+export function createCompanyHost({ tasks, resolveRoute, bindWorker, executeTask, resumeTask, observe = () => {},
   heartbeatMs = 1000, renewLeaseMs, maxExecutionMs = 60_000, pollMs = 1000 } = {}) {
   for (const callback of [resolveRoute, bindWorker, executeTask, observe]) {
     if (typeof callback !== 'function') throw new TypeError('Host callbacks must be functions');
   }
+  if (resumeTask !== undefined && typeof resumeTask !== 'function') throw new TypeError('The recovery callback must be a function');
   bound(heartbeatMs, 'heartbeat', 50, 30_000);
   if (renewLeaseMs !== undefined) bound(renewLeaseMs, 'lease renewal', heartbeatMs * 2, 3_600_000);
   bound(maxExecutionMs, 'execution timeout', 100, 3_600_000);
@@ -22,13 +23,13 @@ export function createCompanyHost({ tasks, resolveRoute, bindWorker, executeTask
   let running = false;
   let unfinished;
 
-  async function runOnce(actor, { projectId, offset = 0, signal }) {
+  async function runAdmitted(actor, { offset = 0, signal }, admit, execute = executeTask) {
     if (running) throw new Error('This host already has an active execution');
     signal?.throwIfAborted();
     if (unfinished) return { status: 'stopping', nextOffset: offset };
     running = true;
     try {
-      const page = scheduler.tick(actor, { projectId, offset, leaseLimit: 1 });
+      const page = admit();
       if (!page.leased.length) return { status: 'idle', nextOffset: page.nextOffset, deferred: page.deferred };
       const { task, attempt } = page.leased[0];
       const binding = { taskId: task.task_id, attemptId: attempt.attempt_id, fence: attempt.fence };
@@ -45,6 +46,7 @@ export function createCompanyHost({ tasks, resolveRoute, bindWorker, executeTask
         controller.signal.throwIfAborted();
         const worker = bindWorker(Object.freeze({ ...binding, agentId: attempt.agent_id }));
         if (!worker) throw new Error('Worker identity is unavailable');
+        const recovery = attempt.recovered_checkpoint_id ? tasks.readHandoffCheckpoint(worker, binding) : null;
         const active = tasks.start(worker, { ...binding, expectedRevision: task.revision });
         heartbeat = setInterval(() => {
           try {
@@ -62,7 +64,7 @@ export function createCompanyHost({ tasks, resolveRoute, bindWorker, executeTask
         });
         const execution = Promise.resolve().then(() => {
           controller.signal.throwIfAborted();
-          return executeTask({ worker, task: active, binding, signal: controller.signal });
+          return execute({ worker, task: active, binding, recovery, signal: controller.signal });
         });
         unfinished = execution;
         const clearExecution = () => { if (unfinished === execution) unfinished = undefined; };
@@ -100,8 +102,32 @@ export function createCompanyHost({ tasks, resolveRoute, bindWorker, executeTask
       running = false;
     }
   }
+  function runOnce(actor, { projectId, offset = 0, signal }) {
+    return runAdmitted(actor, { offset, signal }, () => scheduler.tick(actor, { projectId, offset, leaseLimit: 1 }));
+  }
+
   return Object.freeze({
     runOnce,
+    resumeOnce(actor, { projectId, taskId, expectedRevision, nextAgentId, signal }) {
+      if (!resumeTask) throw new TypeError('A trusted recovery callback is required');
+      return runAdmitted(actor, { signal }, () => {
+        const task = tasks.getTask(actor, { taskId });
+        if (task.project_id !== projectId || task.current_attempt_id === null) {
+          throw Object.assign(new Error('Task recovery is unavailable'), { code: 'STATE' });
+        }
+        if (task.revision !== expectedRevision) {
+          throw Object.assign(new Error('Task revision changed before recovery'), { code: 'CONFLICT' });
+        }
+        const route = resolveRoute(Object.freeze({ actor, task: Object.freeze(task), nextAgentId, recovery: true }));
+        if (!route || typeof route.then === 'function') {
+          if (route instanceof Promise) route.catch(() => {});
+          throw Object.assign(new Error('Recovery route is unavailable'), { code: 'ATTEMPT_CONFIG' });
+        }
+        const { runtimeId, adapterVersion, presetId, roleId, leaseMs } = route;
+        const result = tasks.lease(actor, { taskId, expectedRevision, nextAgentId, runtimeId, adapterVersion, presetId, roleId, leaseMs });
+        return { leased: [result] };
+      }, resumeTask);
+    },
     async run(actor, { projectId, signal }) {
       if (!(signal instanceof AbortSignal)) throw new TypeError('A host stop signal is required');
       let offset = 0;

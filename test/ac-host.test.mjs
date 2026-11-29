@@ -52,3 +52,48 @@ test('shutdown fences a late result and leaves the host stopping until the execu
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(fixture.tasks.getTask(fixture.operator, { taskId: 'first' }).state, 'unknown');
 });
+
+test('host recovery uses a dedicated executor and verified checkpoint for an explicit task revision', async t => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  const operator = { principal_id: 'operator' };
+  const worker = { principal_id: 'worker' };
+  const nextWorker = { principal_id: 'next-worker' };
+  let time = 100;
+  let pending = false;
+  const tasks = createTaskService(db, {
+    clock: () => time,
+    authorize: ({ action, actor }) => action === 'assignee_eligible' || [operator, worker, nextWorker].includes(actor),
+    verifyEvidence: () => true,
+    recoveryBlockers: () => pending ? [{ state: 'unknown' }] : [],
+  });
+  const scope = { projectId: 'local', taskId: 'recover' };
+  const route = { runtimeId: 'fixture', adapterVersion: '1', leaseMs: 10 };
+  const task = tasks.createTask(operator, { ...scope, assigneeAgentId: worker.principal_id, objective: 'Verify host recovery',
+    acceptanceRef: 'criteria', configVersion: 1, capabilityCeilingRef: 'fixture' });
+  const ready = tasks.refreshReadiness(operator, { taskId: scope.taskId, expectedRevision: task.revision });
+  const leased = tasks.lease(operator, { taskId: scope.taskId, ...route, expectedRevision: ready.revision });
+  const firstBinding = { taskId: scope.taskId, attemptId: leased.attempt.attempt_id, fence: leased.attempt.fence };
+  const active = tasks.start(worker, { ...firstBinding, expectedRevision: leased.task.revision });
+  const current = tasks.getTask(operator, { taskId: scope.taskId });
+  const saved = tasks.saveExecutionCheckpoint(worker, { ...firstBinding, expectedRevision: active.revision,
+    eventWatermark: current.event_watermark, recoveryRef: 'verified:runtime-state' });
+  const host = createCompanyHost({ tasks, resolveRoute: () => route, bindWorker: () => nextWorker,
+    executeTask() { assert.fail('Initial execution must not run during recovery'); },
+    resumeTask({ worker: actor, binding, recovery }) {
+      assert.equal(actor, nextWorker);
+      assert.equal(recovery.checkpointId, saved.checkpointId);
+      assert.equal(recovery.snapshot.recoveryRef, 'verified:runtime-state');
+      assert.equal(tasks.verifyLiveAttempt(firstBinding), false);
+      assert.equal(tasks.verifyLiveAttempt(binding), true);
+      return { artifactRefs: ['verified:recovered-report'] };
+    },
+  });
+  time = 110;
+  const resume = { ...scope, expectedRevision: saved.task.revision, nextAgentId: nextWorker.principal_id };
+  pending = true;
+  await assert.rejects(host.resumeOnce(operator, resume), { code: 'RECONCILIATION_REQUIRED' });
+  pending = false;
+  assert.equal((await host.resumeOnce(operator, resume)).status, 'waiting_review');
+  assert.deepEqual(tasks.getTask(operator, { taskId: scope.taskId }).result_artifacts, ['verified:recovered-report']);
+});

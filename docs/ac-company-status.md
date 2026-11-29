@@ -24,10 +24,10 @@
 
 ```sh
 node company-cli.mjs status --directory /absolute/path/from/pilot --project agent-company --as project-controller --task ac-memory-regression
-node docs/ac-workspace-pilot.mjs
+node docs/ac-workspace-pilot.mjs --isolated
 ```
 
-实文件试用以本项目验收文档为基线，在 Linux 私有工作目录收集改动。独立验证者核对候选内容，维护者合并，合并后验收关联到同一补丁和提交。原始文档的字节由试用检查。Linux procfs 支持描述符相对读写。宿主负责工作进程隔离和收集前停止写入。
+实文件试用以本项目验收文档为基线，在 Linux 私有工作目录收集改动。`--isolated` 启用 Bubblewrap，使用只读检出目录、独立网络命名空间和受限临时目录执行固定校验命令。独立验证者核对候选内容，维护者合并，合并后验收关联到同一补丁和提交。生产部署负责 CPU、内存和进程数配额。
 
 本地控制台可用 `node company-cli.mjs web` 启动，参数 `--directory`、`--project` 和 `--as` 与状态查询相同。由本机安全环境提供高熵 `AC_COMPANY_CONSOLE_PASSWORD`，登录用户名为 `ac`。监听地址显示在终端，访问范围为同一台机器的 `127.0.0.1`。控制台默认只读。本机管理员启用 `--manage` 后可按授权请求暂停或取消任务，提交时填写原因并校验当前修订号。
 
