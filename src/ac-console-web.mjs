@@ -1,0 +1,175 @@
+import { createServer } from 'node:http';
+import { timingSafeEqual } from 'node:crypto';
+
+const labels = Object.freeze({
+  draft: '草稿', ready: '就绪', blocked: '阻塞', leased: '已分配', running: '运行中',
+  waiting_review: '待验收', waiting_approval: '待审批', paused: '已暂停', resuming: '恢复中',
+  completed: '已完成', failed: '失败', cancelled: '已取消', unknown: '未知',
+  pending: '等待回执', partial: '部分完成', postexecution_failed: '执行后失败', approved: '通过',
+  rejected: '拒绝', revoked: '撤销', start: '启动', finish: '完成', acceptance: '验收',
+  observed: '已读取', unavailable: '不可用', ended: '已结束', expired: '已过期', unexpired: '有效',
+  artifact: '产物', context: '上下文', normal: '正常', read_only: '只读', no_memory: '无记忆', isolated: '隔离',
+});
+const label = value => Object.hasOwn(labels, value) ? labels[value] : value ?? '—';
+
+const esc = value => String(value ?? '—').replace(/[&<>"']/g, c => ({
+  '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+})[c]);
+const formatTime = value => Number.isSafeInteger(value) && Math.abs(value) <= 8.64e15 ? new Date(value).toISOString() : '—';
+const status = value => `<span class="state" data-state="${esc(value)}">${esc(label(value))}</span>`;
+const fields = entries => `<dl>${entries.map(([key, value]) => `<dt>${esc(key)}</dt><dd>${esc(value)}</dd>`).join('')}</dl>`;
+const nav = ({ taskId, after, cursor } = {}) => {
+  const query = new URLSearchParams();
+  if (taskId) query.set('task', taskId);
+  if (after != null) query.set('after', String(after));
+  if (cursor) query.set('cursor', cursor);
+  return esc(query.size ? `/?${query}` : '/');
+};
+
+const css = `
+:root {
+  color-scheme: dark;
+  --bg: #081518;
+  --panel: #102227;
+  --line: #264751;
+  --ink: #e2f1f2;
+  --muted: #afc9ce;
+  --focus: #7ce6d5;
+  --alert: #f2bb71;
+  --ok: #9fe7a9;
+  font-family: Inter, "Noto Sans SC", system-ui, sans-serif;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font-size: 15px; line-height: 1.55; }
+header, main { width: min(1100px, calc(100% - 32px)); margin: auto; }
+header {
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+  align-items: center;
+  border-bottom: 1px solid var(--line);
+  padding: 1rem 0;
+}
+header p { margin: 0; color: var(--muted); }
+main { padding: 2.5rem 0 3rem; }
+h1 { font-size: clamp(1.6rem, 5vw, 2.2rem); margin: 0; }
+h2 { font-size: 1.125rem; margin: 0 0 1rem; }
+p { margin-top: .5rem; }
+.muted { color: var(--muted); }
+a { color: var(--focus); text-underline-offset: .2em; }
+a:focus-visible { outline: 2px solid var(--focus); outline-offset: 4px; }
+.brand { font-weight: 700; letter-spacing: .09em; text-decoration: none; }
+.row { display: flex; gap: 1rem; align-items: baseline; flex-wrap: wrap; margin-bottom: 1rem; }
+.panel {
+  border: 1px solid var(--line);
+  background: var(--panel);
+  border-radius: 10px;
+  padding: 1.15rem;
+  margin-top: 1rem;
+  min-width: 0;
+}
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(255px, 100%), 1fr)); gap: 1rem; }
+.state {
+  display: inline-flex;
+  border: 1px solid currentcolor;
+  border-radius: 4px;
+  padding: .05rem .5rem;
+  font-size: .86rem;
+  color: var(--muted);
+}
+.state[data-state=completed], .state[data-state=approved], .state[data-state=ready] { color: var(--ok); }
+.state[data-state=running] { color: var(--focus); }
+.state[data-state=blocked], .state[data-state=unknown], .state[data-state=failed] { color: var(--alert); }
+.scroll { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; }
+th, td { padding: .7rem .75rem; text-align: left; border-bottom: 1px solid var(--line); }
+th { color: var(--muted); font-weight: 600; font-size: .86rem; }
+td a, dd { overflow-wrap: anywhere; }
+dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: .45rem .85rem; margin: 0; }
+dt { color: var(--muted); }
+dd { margin: 0; }
+footer { margin-top: 1.25rem; color: var(--muted); }
+@media (max-width: 500px) {
+  main { padding-top: 1.5rem; }
+  th, td { padding: .55rem .5rem; }
+}
+`;
+
+function shell(title, projectId, body) {
+  return `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)} · AC 控制台</title><style>${css}</style><header><a class="brand" href="/" aria-label="AC 任务概览">AC · AGENT COMPANY</a><p>${esc(projectId)}</p></header><main>${body}</main></html>`;
+}
+
+function renderList(view) {
+  const { tasks, freshness, page_counts: counts } = view;
+  const rows = tasks.map(item => `<tr><td><a href="${nav({ taskId: item.task_id })}">${esc(item.task_id)}</a></td><td>${status(item.state)}</td><td>${esc(item.assignee_agent_id)}</td><td>${esc(item.event_watermark)}</td></tr>`).join('');
+  return shell('项目概览', view.project_id, `<h1>项目任务</h1><p class="muted">本页 ${esc(counts.tasks)} 项 · ${esc(formatTime(freshness.generated_at))}</p><section class="panel">${rows ? `<div class="scroll"><table><thead><tr><th>任务</th><th>状态</th><th>负责人</th><th>事件水位</th></tr></thead><tbody>${rows}</tbody></table></div>` : '<p>本页没有可见任务。</p>'}</section>${view.next_cursor ? `<footer><a href="${nav({ cursor: view.next_cursor })}">下一页</a></footer>` : ''}`);
+}
+
+function renderDetail(view) {
+  const { task, attempt, execution_checkpoint: cp, pending_actions: actions, events, gates, freshness } = view;
+  const pending = actions.counts ? Object.entries(actions.counts).map(([state, count]) => [label(state), count]) : [['外部动作', label(actions.status)]];
+  if (actions.approvals) pending.push(['待审批', actions.approvals.pending], ['已批准待消费', actions.approvals.approved_unconsumed]);
+  const rows = events.entries.map(item => `<tr><td>${esc(item.seq)}</td><td>${esc(item.type)}</td><td>${esc(item.task_revision)}</td><td>${esc(formatTime(item.at))}</td></tr>`).join('');
+  const body = `<p><a href="/">返回任务列表</a></p><div class="row"><h1>${esc(task.task_id)}</h1>${status(task.state)}</div>
+    <p class="muted">观测于 ${esc(formatTime(freshness.generated_at))} · 事件水位 ${esc(freshness.event_watermark)}</p>
+    <div class="grid">
+    <section class="panel"><h2>调度</h2>${fields([['负责人', task.assignee_agent_id], ['记忆模式', label(task.memory_mode)], ['调度器', view.dispatcher_stopped ? '已停止' : '开放'], ['任务修订', task.revision], ['配置版本', task.config_version]])}</section>
+    <section class="panel"><h2>执行尝试</h2>${attempt ? fields([['运行时', attempt.runtime_id], ['适配器', attempt.adapter_version], ['Fence', attempt.fence], ['租约', label(attempt.lease_time_status)]]) : '<p class="muted">尚未分配</p>'}</section>
+    <section class="panel"><h2>执行检查点</h2>${cp ? fields([['编号', cp.checkpoint_id], ['事件水位', cp.event_watermark], ['当前复验', label(cp.current_verification)]]) : '<p class="muted">没有记录</p>'}</section>
+    <section class="panel"><h2>外部动作</h2>${fields(pending)}</section>
+    <section class="panel"><h2>验收门禁</h2>${gates.length ? fields(gates.map(gate => [label(gate.gate), label(gate.decision)])) : '<p class="muted">没有记录</p>'}</section>
+    <section class="panel"><h2>资源观测</h2>${fields([['总成本', label(view.cost.status)], ['实际记忆引用', label(view.actual_memory_usage.status)]])}</section>
+    </div><section class="panel"><h2>事件</h2><div class="scroll"><table><thead><tr><th>序号</th><th>类型</th><th>修订</th><th>时间 UTC</th></tr></thead><tbody>${rows}</tbody></table></div></section>
+    ${events.next_after_seq != null ? `<footer><a href="${nav({ taskId: task.task_id, after: events.next_after_seq })}">更早页面之后的事件</a></footer>` : ''}`;
+  return shell(task.task_id, task.project_id, body);
+}
+
+/** The caller binds an authenticated, dedicated local console principal and controls listen(). */
+export function createLocalConsoleServer({ view, actor, projectId, password }) {
+  if (!view || typeof view.getTaskDetail !== 'function' || typeof view.listTasks !== 'function' || !actor ||
+      typeof projectId !== 'string' || typeof password !== 'string' || !/^[A-Za-z0-9_-]{24,128}$/.test(password)) {
+    throw new TypeError('A console projection, actor, project and high-entropy password are required');
+  }
+  const expected = Buffer.from(`Basic ${Buffer.from(`ac:${password}`).toString('base64')}`);
+  function reply(res, code, body, extra = {}) {
+    res.writeHead(code, {
+      'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+      'Referrer-Policy': 'no-referrer', ...extra,
+    });
+    res.end(body);
+  }
+  return createServer({ requestTimeout: 5000, headersTimeout: 5000, maxHeaderSize: 8192 }, (req, res) => {
+    const address = req.socket.localAddress;
+    const expectedHost = address === '127.0.0.1' ? `127.0.0.1:${req.socket.localPort}` : null;
+    if (!expectedHost || req.socket.remoteAddress !== '127.0.0.1' || req.headers.host !== expectedHost || req.headers.origin) {
+      return reply(res, 403, '本机地址校验失败');
+    }
+    if (req.method !== 'GET') return reply(res, 405, '此入口只读', { Allow: 'GET' });
+    const auth = Buffer.from(req.headers.authorization ?? '');
+    if (auth.length !== expected.length || !timingSafeEqual(auth, expected)) {
+      return reply(res, 401, 'AC 本地控制台需要登录', { 'WWW-Authenticate': 'Basic realm="AC local console", charset="UTF-8"' });
+    }
+    try {
+      if (!req.url?.startsWith('/') || req.url.startsWith('//') || req.url.length > 2048) return reply(res, 400, '请求无效');
+      const url = new URL(req.url, `http://${expectedHost}`);
+      if (url.pathname !== '/') return reply(res, 404, '页面不可用');
+      const params = url.searchParams;
+      if ([...params.keys()].some(key => !['task', 'after', 'cursor'].includes(key) || params.getAll(key).length !== 1)) {
+        return reply(res, 400, '查询参数无效');
+      }
+      if (params.has('task')) {
+        const after = params.get('after') ?? '0';
+        if (!/^\d{1,15}$/.test(after) || params.has('cursor')) return reply(res, 400, '分页位置无效');
+        return reply(res, 200, renderDetail(view.getTaskDetail(actor, { projectId, taskId: params.get('task'), afterEventSeq: Number(after) })));
+      }
+      if (params.has('after')) return reply(res, 400, '分页位置无效');
+      const cursor = params.get('cursor') ?? undefined;
+      return reply(res, 200, renderList(view.listTasks(actor, { projectId, cursor })));
+    } catch (error) {
+      if (error?.code === 'INVALID') return reply(res, 400, '查询参数无效');
+      if (['NOT_FOUND', 'DENIED', 'UNAVAILABLE'].includes(error?.code)) return reply(res, 404, '任务不可用');
+      return reply(res, 500, '控制台读取失败');
+    }
+  });
+}

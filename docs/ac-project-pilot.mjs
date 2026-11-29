@@ -35,7 +35,7 @@ try {
   }
   grant(controllerId, 'tasks', ['create', 'schedule', 'read', 'lease', 'attempt_config', 'events']);
   grant(controllerId, 'evidence', ['record']);
-  grant(controllerId, 'console', ['readTask', 'readActions']);
+  grant(controllerId, 'console', ['listTasks', 'readTask', 'readActions']);
   grant(workerId, 'tasks', ['start', 'submit']);
   grant(workerId, 'presets', ['modelContext']);
   grant(workerId, 'evidence', ['reattest']);

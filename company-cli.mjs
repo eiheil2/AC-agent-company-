@@ -4,10 +4,14 @@ import { isAbsolute, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { DatabaseSync } from 'node:sqlite';
 import { createConsoleService } from './src/ac-console.mjs';
+import { createLocalConsoleServer } from './src/ac-console-web.mjs';
+import { once } from 'node:events';
 import { createPolicyService } from './src/ac-policy.mjs';
 import { CONTROL_RESTORE_MARKER, assertWritableControlDatabase } from './src/ac-control-backup.mjs';
 
-const help = 'ac-company status --directory /absolute/control-dir --project PROJECT --as PRINCIPAL [--task TASK]';
+const help = `ac-company status --directory /absolute/control-dir --project PROJECT --as PRINCIPAL [--task TASK]
+ac-company web --directory /absolute/control-dir --project PROJECT --as PRINCIPAL [--port 0]
+Local web password comes from AC_COMPANY_CONSOLE_PASSWORD.`;
 function usage(message) {
   console.error(`${message}\n${help}`);
   process.exitCode = 2;
@@ -32,12 +36,13 @@ function privateDirectory(value) {
 
 try {
   const { positionals, values } = parseArgs({ allowPositionals: true, options: {
-    directory: { type: 'string' }, project: { type: 'string' }, as: { type: 'string' }, task: { type: 'string' }, help: { type: 'boolean' },
+    directory: { type: 'string' }, project: { type: 'string' }, as: { type: 'string' },
+    task: { type: 'string' }, port: { type: 'string' }, help: { type: 'boolean' },
   } });
   if (values.help || positionals.length === 0) {
     console.log(help);
-  } else if (positionals[0] !== 'status' || positionals.length !== 1 || !values.project || !values.as) {
-    usage('A status command and its project and principal are required');
+  } else if (!['status', 'web'].includes(positionals[0]) || positionals.length !== 1 || !values.project || !values.as) {
+    usage('Supply a command, project and principal');
   } else {
     const directory = privateDirectory(values.directory);
     const db = new DatabaseSync(join(directory, 'ac.db'), { open: true, readOnly: true });
@@ -48,8 +53,25 @@ try {
       const view = createConsoleService(db, { authorize: request => policy.authorize({ ...request, domain: 'console' }) });
       const actor = policy.bindActor(values.as);
       const input = { projectId: values.project };
-      const output = values.task ? view.getTaskDetail(actor, { ...input, taskId: values.task }) : view.listTasks(actor, input);
-      console.log(JSON.stringify(output, null, 2));
+      if (positionals[0] === 'web') {
+        const port = values.port ?? '0';
+        if (values.task || !/^\d{1,5}$/.test(port) || Number(port) > 65535) throw new Error('Invalid console options');
+        view.listTasks(actor, { ...input, limit: 1 });
+        const server = createLocalConsoleServer({ view, actor, ...input, password: process.env.AC_COMPANY_CONSOLE_PASSWORD });
+        server.listen(Number(port), '127.0.0.1');
+        await once(server, 'listening');
+        console.log(`AC console at http://127.0.0.1:${server.address().port}/`);
+        const stop = () => server.close();
+        process.once('SIGINT', stop);
+        process.once('SIGTERM', stop);
+        await once(server, 'close');
+        process.removeListener('SIGINT', stop);
+        process.removeListener('SIGTERM', stop);
+      } else {
+        if (values.port) throw new Error('Status does not take a port');
+        const output = values.task ? view.getTaskDetail(actor, { ...input, taskId: values.task }) : view.listTasks(actor, input);
+        console.log(JSON.stringify(output, null, 2));
+      }
     } finally { db.close(); }
   }
 } catch (error) {

@@ -297,9 +297,14 @@ export function createTaskService(db, options = {}) {
         const patch = {};
         if (gate === 'acceptance' && decision === 'approved') patch.state = 'completed';
         if (gate === 'acceptance' && task.state === 'completed' && decision === 'revoked') patch.state = 'waiting_review';
-        if (rule.phase === 'start' && decision !== 'approved' && ['leased', 'running'].includes(task.state)) {
-          expire(getAttempt(task.current_attempt_id), 'start_gate_revoked');
-          Object.assign(patch, { state: 'unknown', fence: task.fence + 1 });
+        if (rule.phase === 'start' && decision !== 'approved') {
+          if (['leased', 'running'].includes(task.state)) {
+            expire(getAttempt(task.current_attempt_id), 'start_gate_revoked');
+            Object.assign(patch, { state: 'unknown', fence: task.fence + 1 });
+          } else if (task.state === 'completed') {
+            db.prepare("UPDATE ac_task_gate SET decision='revoked' WHERE task_id=? AND gate='acceptance'").run(taskId);
+            patch.state = 'waiting_review';
+          }
         }
         const next = refresh(mutate(task, patch, 'gate_decided', id, { gate, decision, attemptId }), id);
         if (task.state !== next.state) refreshDependents(taskId, id);
@@ -325,6 +330,7 @@ export function createTaskService(db, options = {}) {
           checkRecovery(taskId);
           if (prior.started_at !== null || task.current_checkpoint_id !== null) recovered = checkpointFor(task, actor, 'recover_execution');
         } else if (task.state !== 'ready') fail('STATE', 'Task is not ready');
+        if (!prior && agentId !== task.assignee_agent_id) fail('DENIED', 'Initial lease must use the assigned agent');
         if (blockers({ ...task, assignee_agent_id: agentId }).length) fail('GATE', 'Task cannot be dispatched with current prerequisites');
         if ((presetId === undefined) !== (roleId === undefined)) fail('INVALID', 'Preset and role must be supplied together');
         if (presetId !== undefined) {
@@ -465,8 +471,11 @@ export function createTaskService(db, options = {}) {
     appendExternalEvent(input) {
       if (!db.isTransaction) fail('STATE', 'External event must be part of its ledger transaction');
       const task = requireTask(input.taskId);
-      if (input.projectId !== task.project_id || settled.has(task.state) && input.type === 'dispatched') fail('STATE', 'External event does not match an actionable task');
-      const details = { intentId: input.intentId, dispatchId: input.dispatchId ?? null, approvalId: input.approvalId ?? null };
+      if (input.projectId !== task.project_id || (settled.has(task.state) && input.type === 'action.dispatched')) {
+        fail('STATE', 'External event does not match an actionable task');
+      }
+      const details = { intentId: input.intentId, dispatchId: input.dispatchId ?? null, approvalId: input.approvalId ?? null,
+        state: input.state ?? null, attemptId: input.attemptId ?? null, fence: input.fence ?? null };
       return event(task, text(input.type, 'event type', 128), 'action-ledger', details);
     },
   });

@@ -24,7 +24,12 @@
 
 ```sh
 node company-cli.mjs status --directory /absolute/path/from/pilot --project agent-company --as project-controller --task ac-memory-regression
+node docs/ac-workspace-pilot.mjs
 ```
+
+实文件试用以本项目验收文档为基线，在 Linux 私有工作目录收集改动。独立验证者核对候选内容，维护者合并，合并后验收关联到同一补丁和提交。原始文档的字节由试用检查。Linux procfs 支持描述符相对读写。宿主负责工作进程隔离和收集前停止写入。
+
+本地控制台可用 `node company-cli.mjs web` 启动，参数 `--directory`、`--project` 和 `--as` 与状态查询相同。由本机安全环境提供高熵 `AC_COMPANY_CONSOLE_PASSWORD`，登录用户名为 `ac`。监听地址显示在终端，访问范围为同一台机器的 `127.0.0.1`。
 
 模型现场抽检使用相同的短审查目的。OpenCode 的 `opencode/deepseek-v4.1-flash-free`、`agentrouter/gpt-6.2-astra`、`agentrouter/gpt-6.2-sol`、`xingchi/gpt-6.1-sol` 各有一次成功响应，CLI 事件中该次费用为 0。账户剩余额度仍未知。AGY 也成功完成一次只读审查。
 
@@ -32,4 +37,4 @@ node company-cli.mjs status --directory /absolute/path/from/pilot --project agen
 
 当前是 P0 开发里程碑。E03、E04、E06–E09、E14–E15、E18 的部分核心断言已有真实 SQLite 集成或独立进程故障测试。其余端到端场景按规范逐项验收。
 
-当前缺口包括持续运行的受限宿主、账号与项目权限集成、控制面与记忆存储的统一恢复语义、运行时恢复证据与上下文的交叉验证、真实工作进程隔离、控制台、P1/P2 功能与设备现场验证。已有供应商路由能够返回文本。恢复、配额或工具控制能力仍需分别证明。
+当前缺口包括持续运行的受限宿主、账号登录与多设备会话、控制面与记忆存储的统一恢复语义、真实运行时检查点、OS 工作进程隔离、控制台写操作及 P1/P2 现场验证。已有供应商路由能够返回文本，恢复、配额和工具控制能力分别验证。逐项记录见[验收进度](ac-acceptance.md)。
