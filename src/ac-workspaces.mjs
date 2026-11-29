@@ -304,11 +304,11 @@ export function createWorkspaceService(db, { authorize = () => false, isFenceCur
     });
   }
 
-  function currentFence(assignment) {
+  function currentFence(assignment, patchId) {
     const { projectId, assignmentId, taskId, attemptId, agentId, fence } = assignment;
     if (!isFenceCurrent) unavailable();
     let result;
-    try { result = isFenceCurrent(Object.freeze({ projectId, assignmentId, taskId, attemptId, agentId, fence })); }
+    try { result = isFenceCurrent(Object.freeze({ projectId, assignmentId, taskId, attemptId, agentId, fence, patchId })); }
     catch { fail('FENCE_UNAVAILABLE', 'Workspace lease authority could not be reached'); }
     if (types.isPromise(result)) result.catch(() => {});
     if (typeof result !== 'boolean') fail('FENCE_UNAVAILABLE', 'Workspace lease authority must return a synchronous boolean');
@@ -373,7 +373,7 @@ export function createWorkspaceService(db, { authorize = () => false, isFenceCur
     const projectId = patch.assignment.projectId;
     if (nextPatchId(projectId) !== patch.patchId) fail('QUEUE_ORDER', 'An earlier patch must be resolved first');
     const head = projectHead(projectId);
-    if (!currentFence(patch.assignment)) return resolve(patch, actor, 'stale_fence', head);
+    if (!currentFence(patch.assignment, patch.patchId)) return resolve(patch, actor, 'stale_fence', head);
     if (head !== patch.baseCommitId) return resolve(patch, actor, 'conflict', head);
     return null;
   }
@@ -532,6 +532,7 @@ export function createWorkspaceService(db, { authorize = () => false, isFenceCur
       const commitId = args.commitId === undefined ? null : id(args.commitId, 'verified commit ID', HASH);
       const claim = Object.freeze({ patchId: patch.patchId, snapshotId, commitId, outcome, evidenceRef, verifiedBy: actor.agentId });
       authorizePatch('recordVerification', actor, projectId, patch, { verification: claim });
+      if (actor.agentId === patch.assignment.agentId) unavailable();
       if (snapshotId !== patch.snapshotId) fail('VERIFICATION_MISMATCH', 'Verification must target the exact patch snapshot');
       const verificationId = objectId('verification', claim);
       const recorded = verification(verificationId);

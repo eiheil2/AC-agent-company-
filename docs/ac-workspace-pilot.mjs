@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { createManagedCompany } from '../src/ac-company.mjs';
 import { createWorkspaceFilesBridge } from '../src/ac-workspace-files.mjs';
+import { sha256EvidenceValue } from '../src/ac-evidence.mjs';
 
 if (process.platform !== 'linux') throw new Error('The real-file pilot requires Linux');
 const projectId = 'agent-company';
@@ -40,8 +41,12 @@ try {
   const grant = (principalId, domain, actions) => {
     for (const action of actions) policy.setGrant(admin, { projectId, principalId, domain, action, allow: true, reason });
   };
-  grant(adminId, 'tasks', ['create', 'read', 'schedule', 'lease', 'attempt_config']);
-  grant(workerId, 'tasks', ['start']);
+  grant(adminId, 'tasks', ['create', 'read', 'schedule', 'lease', 'attempt_config', 'gate:merge']);
+  grant(workerId, 'tasks', ['start', 'submit']);
+  grant(reviewerId, 'tasks', ['gate:review', 'gate:acceptance']);
+  grant(adminId, 'evidence', ['record', 'reattest']);
+  grant(workerId, 'evidence', ['reattest']);
+  grant(reviewerId, 'evidence', ['record', 'reattest']);
   grant(adminId, 'workspaces', ['initializeProject', 'assignWork', 'mergePatch', 'acceptVerification']);
   grant(workerId, 'workspaces', ['readFile', 'writeFiles', 'submitPatch']);
   grant(reviewerId, 'workspaces', ['readMergeFile', 'recordVerification']);
@@ -51,7 +56,7 @@ try {
   const current = () => tasks.getTask(admin, { taskId });
   const revision = () => ({ taskId, expectedRevision: current().revision });
   tasks.createTask(admin, { taskId, projectId, assigneeAgentId: workerId, objective: reason,
-    acceptanceRef: 'documentation-proof', configVersion: 1, capabilityCeilingRef: 'acceptance-doc-only' });
+    acceptanceRef: 'documentation-proof', configVersion: 1, capabilityCeilingRef: 'acceptance-doc-only', finishGates: ['review', 'merge'] });
   tasks.refreshReadiness(admin, revision());
   const { attempt } = tasks.lease(admin, { ...revision(), runtimeId: 'local-node', adapterVersion: '1', leaseMs: 60_000 });
   const binding = { taskId, attemptId: attempt.attempt_id, fence: attempt.fence };
@@ -76,12 +81,31 @@ try {
   const evidenceRef = verifyBytes();
   const verification = { projectId, patchId: patch.patchId, snapshotId: patch.snapshotId, outcome: 'passed', evidenceRef };
   const checked = workspaces.recordVerification(reviewer, verification);
-  const merged = workspaces.mergePatch(admin, { projectId, patchId: patch.patchId, verificationId: checked.verificationId });
+  const mergeArgs = { projectId, patchId: patch.patchId, verificationId: checked.verificationId };
+  assert.throws(() => workspaces.mergePatch(admin, mergeArgs), { code: 'DENIED' });
+  const artifacts = [patch.patchId];
+  const evidenceScope = { projectId, taskId, attemptId: binding.attemptId };
+  const files = [{ name: 'workspace-review.txt', content: evidenceRef }];
+  control.evidence.record(reviewer, { files, binding: { ...evidenceScope, kind: 'artifact_manifest',
+    taskRevision: current().revision, fence: binding.fence, manifestHash: sha256EvidenceValue(artifacts) } });
+  tasks.submitForReview(worker, { ...revision(), ...binding, artifactRefs: artifacts });
+  const approve = (operator, gate) => {
+    const latest = revision();
+    const attestation = control.evidence.record(operator, { files, binding: { ...evidenceScope, kind: 'gate',
+      taskRevision: latest.expectedRevision, gate, decision: 'approved' } });
+    return tasks.decideGate(operator, { ...latest, gate, decision: 'approved', evidenceRef: attestation.evidenceRef });
+  };
+  assert.equal(approve(reviewer, 'review').state, 'waiting_review');
+  assert.equal(approve(reviewer, 'acceptance').state, 'waiting_review');
+  assert.throws(() => approve(admin, 'merge'), { code: 'EVIDENCE' });
+  const merged = workspaces.mergePatch(admin, mergeArgs);
   assert.equal(merged.status, 'merged');
   assert.equal(verifyBytes(), evidenceRef);
   const post = workspaces.recordVerification(reviewer, { ...verification, commitId: merged.commitId });
   const accepted = workspaces.acceptVerification(admin, { projectId, patchId: patch.patchId, verificationId: post.verificationId });
-  console.log(JSON.stringify({ directory, taskId, patchId: patch.patchId, commitId: merged.commitId,
+  const completed = approve(admin, 'merge');
+  assert.equal(completed.state, 'completed');
+  console.log(JSON.stringify({ directory, taskId, state: completed.state, patchId: patch.patchId, commitId: merged.commitId,
     acceptanceId: accepted.acceptanceId, evidenceRef, path }));
 } finally {
   db.close();

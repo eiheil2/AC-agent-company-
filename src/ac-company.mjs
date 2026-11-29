@@ -82,7 +82,21 @@ export function createCompanyControl(db, {
     if (request.operation === 'reattest' && gateActors.has(request.actor)) return allowNormalized('evidence', evidenceAccess);
     return allow('evidence', evidenceAccess);
   } });
+  function verifyMergedOutput(task) {
+    const artifacts = task.result_artifacts;
+    if (!artifacts.length) return false;
+    const candidates = db.prepare(`SELECT p.patch_id, q.status, q.resolution_commit_id, a.agent_id
+      FROM ac_ws_patch p JOIN ac_ws_assignment a USING(assignment_id) JOIN ac_ws_queue q USING(patch_id)
+      WHERE a.project_id=? AND a.task_id=? AND a.attempt_id=? AND p.patch_id IN (${artifacts.map(() => '?').join(',')})`)
+      .all(task.project_id, task.task_id, task.current_attempt_id, ...artifacts);
+    if (!candidates.length) return false;
+    const inspected = db.prepare(`SELECT 1 FROM ac_ws_verification v JOIN ac_ws_acceptance a USING(verification_id)
+      WHERE v.patch_id=? AND v.commit_id=? AND v.outcome='passed' AND v.verified_by<>? AND a.accepted_by<>?`);
+    return candidates.every(patch => patch.status === 'merged' &&
+      inspected.get(patch.patch_id, patch.resolution_commit_id, patch.agent_id, patch.agent_id));
+  }
   function recheckGate({ task, gate }) {
+    if (gate.gate === 'merge' && !verifyMergedOutput(task)) return false;
     if (!gate.decided_by || !gate.evidence_ref || !Number.isSafeInteger(gate.attested_revision)) return false;
     const actor = { principal_id: gate.decided_by };
     if (!allowNormalized('tasks', { action: `gate:${gate.gate}`, actor, task })) return false;
@@ -126,7 +140,8 @@ export function createCompanyControl(db, {
   const tasks = createTaskService(db, {
     clock,
     authorize: request => allow('tasks', request) && eligibleForTask(request),
-    verifyEvidence: verifyTaskEvidence ?? verifyTaskRecord,
+    verifyEvidence: request => (request.operation !== 'gate' || request.gate !== 'merge' || request.decision !== 'approved' ||
+      verifyMergedOutput(request.task)) && (verifyTaskEvidence ?? verifyTaskRecord)(request) === true,
     isGateCurrent: verifyTaskEvidence ? undefined : recheckGate,
     verifyRuntimePause,
     canDispatch: () => operating.allows('tasks', { action: 'lease' }),
@@ -166,8 +181,14 @@ export function createCompanyControl(db, {
     onEvent: event => { tasks.appendExternalEvent(event); },
   });
   const workspaces = createWorkspaceService(db, {
-    authorize: request => allow('workspaces', request),
-    isFenceCurrent: binding => findProject(binding.taskId) === binding.projectId && tasks.verifyLiveAttempt(binding),
+    authorize(request) {
+      const { action, patch, assignment } = request;
+      if (!allow('workspaces', request)) return false;
+      if (action !== 'mergePatch' || !patch || patch.status === 'merged' || !tasks.hasMergeGate(assignment.taskId)) return true;
+      return tasks.isSubmittedPatchCurrent({ ...assignment, patchId: patch.patchId }, { requireAccepted: true });
+    },
+    isFenceCurrent: binding => findProject(binding.taskId) === binding.projectId && (tasks.verifyLiveAttempt(binding) ||
+      (binding.patchId !== undefined && tasks.isSubmittedPatchCurrent(binding))),
   });
   const skills = createSkillService(db, { authorize: request => allowNormalized('skills', request), verifyTestEvidence: verifySkillEvidence, clock });
   const collaboration = createCollaborationService(db, {

@@ -166,3 +166,25 @@ test('pause request stops dispatch, and cancellation preserves unresolved action
   assert.equal(cancelled.requiresReconciliation, true);
   assert.throws(() => lease(service, cancelled.task), { code: 'STATE' });
 });
+
+test('configured review and merge gates must pass in order and are invalidated after upstream revocation', t => {
+  const { service } = fixture(t);
+  const task = service.createTask(admin, input('task1', { finishGates: ['review', 'merge'] }));
+  service.refreshReadiness(admin, withRevision(task));
+  const { running, binding } = start(service);
+  const waiting = service.submitForReview(agent, { ...binding, ...withRevision(running), artifactRefs: ['artifact:report'] });
+  assert.throws(() => decide(service, review, waiting, 'acceptance', 'approved'), { code: 'GATE' });
+  const reviewed = decide(service, review, waiting, 'review', 'approved');
+  assert.equal(reviewed.state, 'waiting_review');
+  assert.throws(() => decide(service, review, reviewed, 'merge', 'approved'), { code: 'GATE' });
+  const accepted = decide(service, review, reviewed, 'acceptance', 'approved');
+  assert.equal(accepted.state, 'waiting_review');
+  const merged = decide(service, admin, accepted, 'merge', 'approved');
+  assert.equal(merged.state, 'completed');
+  const revoked = decide(service, review, merged, 'review', 'revoked');
+  assert.equal(revoked.state, 'waiting_review');
+  assert.deepEqual(service.listEvents(admin, { taskId: 'task1' }).at(-1).details.invalidated.sort(), ['acceptance', 'merge']);
+  const reapproved = decide(service, review, revoked, 'review', 'approved');
+  assert.equal(reapproved.state, 'waiting_review');
+  assert.throws(() => decide(service, admin, reapproved, 'merge', 'approved'), { code: 'GATE' });
+});

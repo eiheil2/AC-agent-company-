@@ -19,6 +19,7 @@ const parse = JSON.parse;
 const modes = new Set(['normal', 'read_only', 'no_memory', 'isolated']);
 const settled = new Set(['completed', 'cancelled', 'failed']);
 export const TASK_GATE_TYPES = Object.freeze(['safety', 'budget', 'approval', 'acceptance', 'review', 'merge']);
+const finishGateOrder = ['review', 'acceptance', 'merge'];
 
 export function migrateTasks(db) {
   const nested = db.isTransaction;
@@ -232,7 +233,7 @@ export function createTaskService(db, options = {}) {
     createTask(actor, input) {
       return tx(() => {
         const { taskId, projectId, parentTaskId, assigneeAgentId, objective, acceptanceRef, configVersion,
-          capabilityCeilingRef, riskLevel = 'normal', memoryMode = 'normal', startGates = [] } = input;
+          capabilityCeilingRef, riskLevel = 'normal', memoryMode = 'normal', startGates = [], finishGates = [] } = input;
         const task = { task_id: objectId(taskId, 'task ID'), project_id: objectId(projectId, 'project ID'),
           parent_task_id: parentTaskId == null ? null : objectId(parentTaskId, 'parent task ID'),
           assignee_agent_id: objectId(assigneeAgentId, 'assignee'), objective: text(objective, 'objective'),
@@ -243,14 +244,18 @@ export function createTaskService(db, options = {}) {
         if (row(taskId)) fail('CONFLICT', 'Task already exists');
         if (task.parent_task_id && requireTask(task.parent_task_id).project_id !== projectId) fail('DENIED', 'Task parent is not in the same project');
         if (!Array.isArray(startGates) || startGates.length > 3 || startGates.some(g => !['safety', 'budget', 'approval'].includes(g))) fail('INVALID', 'Invalid start gates');
+        if (!Array.isArray(finishGates) || finishGates.length > 2 || finishGates.some(gate => !['review', 'merge'].includes(gate))) {
+          fail('INVALID', 'Invalid finish gates');
+        }
         const required = new Set(startGates);
+        const finish = new Set(['acceptance', ...finishGates]);
         if (riskLevel === 'elevated') { required.add('safety'); required.add('approval'); }
         db.prepare(`INSERT INTO ac_task(task_id,project_id,parent_task_id,revision,objective,assignee_agent_id,memory_mode,risk_level,
           acceptance_ref,config_version,capability_ceiling_ref,state,created_by,created_at) VALUES(?,?,?,1,?,?,?,?,?,?,?,'draft',?,?)`)
           .run(taskId, projectId, task.parent_task_id, task.objective, task.assignee_agent_id, memoryMode, riskLevel,
             task.acceptance_ref, configVersion, task.capability_ceiling_ref, id, now());
         for (const gate of required) db.prepare("INSERT INTO ac_task_gate(task_id,gate,phase) VALUES(?,?,'start')").run(taskId, gate);
-        db.prepare("INSERT INTO ac_task_gate(task_id,gate,phase) VALUES(?,'acceptance','finish')").run(taskId);
+        for (const gate of finish) db.prepare("INSERT INTO ac_task_gate(task_id,gate,phase) VALUES(?,?,'finish')").run(taskId, gate);
         const created = requireTask(taskId);
         event(created, 'task_created', id, {}, 0);
         return taskView(created);
@@ -337,6 +342,10 @@ export function createTaskService(db, options = {}) {
           if (task.state !== 'waiting_review' && !(task.state === 'completed' && decision === 'revoked')) fail('STATE', 'No current work is awaiting acceptance');
           if (decision === 'approved') {
             if (blockers(task).length) fail('GATE', 'A dependency or start Gate failed');
+            const earlier = gates(taskId).filter(item => item.phase === 'finish' && finishGateOrder.indexOf(item.gate) < finishGateOrder.indexOf(gate));
+            if (earlier.some(item => !approvedGate(task, item) || item.attempt_id !== task.current_attempt_id)) {
+              fail('GATE', 'An earlier finish Gate is unverified');
+            }
             checkRecovery(taskId);
           }
         }
@@ -346,18 +355,29 @@ export function createTaskService(db, options = {}) {
         db.prepare(`UPDATE ac_task_gate SET decision=?,evidence_ref=?,decided_by=?,attempt_id=?,attested_revision=?,attested_attempt_id=?
           WHERE task_id=? AND gate=?`).run(decision, ref, id, attemptId, task.revision, task.current_attempt_id, taskId, gate);
         const patch = {};
-        if (gate === 'acceptance' && decision === 'approved') patch.state = 'completed';
-        if (gate === 'acceptance' && task.state === 'completed' && decision === 'revoked') patch.state = 'waiting_review';
+        let invalidated = [];
+        if (rule.phase === 'finish') {
+          const rules = gates(taskId).filter(item => item.phase === 'finish');
+          const later = rules.filter(item => item.decision === 'approved' && finishGateOrder.indexOf(item.gate) > finishGateOrder.indexOf(gate));
+          for (const item of later) db.prepare("UPDATE ac_task_gate SET decision='revoked' WHERE task_id=? AND gate=?").run(taskId, item.gate);
+          invalidated = later.map(item => item.gate);
+          if (decision === 'approved' && !invalidated.length && rules.every(item => approvedGate(task, item) && item.attempt_id === task.current_attempt_id)) {
+            patch.state = 'completed';
+          } else if (task.state === 'completed') {
+            patch.state = 'waiting_review';
+          }
+        }
         if (rule.phase === 'start' && decision !== 'approved') {
           if (['leased', 'running', 'pausing'].includes(task.state)) {
             expire(getAttempt(task.current_attempt_id), 'start_gate_revoked');
             Object.assign(patch, { state: 'unknown', fence: task.fence + 1 });
-          } else if (task.state === 'completed') {
-            db.prepare("UPDATE ac_task_gate SET decision='revoked' WHERE task_id=? AND gate='acceptance'").run(taskId);
+          } else if (['completed', 'waiting_review'].includes(task.state)) {
+            invalidated = gates(taskId).filter(item => item.phase === 'finish' && item.decision === 'approved').map(item => item.gate);
+            db.prepare("UPDATE ac_task_gate SET decision='revoked' WHERE task_id=? AND phase='finish' AND decision='approved'").run(taskId);
             patch.state = 'waiting_review';
           }
         }
-        const next = refresh(mutate(task, patch, 'gate_decided', id, { gate, decision, attemptId }), id);
+        const next = refresh(mutate(task, patch, 'gate_decided', id, { gate, decision, attemptId, invalidated }), id);
         if (task.state !== next.state) refreshDependents(taskId, id);
         return taskView(next);
       });
@@ -576,6 +596,21 @@ export function createTaskService(db, options = {}) {
         for (const task of db.prepare("SELECT * FROM ac_task WHERE state='blocked'").all()) refresh(task, id);
         return { stopped: false };
       });
+    },
+    hasMergeGate(taskId) {
+      return gates(taskId).some(gate => gate.gate === 'merge');
+    },
+    isSubmittedPatchCurrent({ projectId, taskId, attemptId, agentId, fence, patchId }, { requireAccepted = false } = {}) {
+      const task = row(taskId);
+      const attempt = getAttempt(attemptId);
+      if (!task || !attempt || task.project_id !== projectId || task.state !== 'waiting_review' || task.current_attempt_id !== attemptId ||
+          task.fence !== fence + 1 || attempt.task_id !== taskId || attempt.agent_id !== agentId ||
+          attempt.fence !== fence || attempt.end_reason !== 'submitted' || !parse(task.result_artifacts).includes(patchId) || blockers(task).length) return false;
+      const pending = recoveryBlockers(taskId);
+      if (!Array.isArray(pending) || pending.length) return false;
+      if (!requireAccepted) return true;
+      const required = gates(taskId).filter(gate => gate.phase === 'finish' && gate.gate !== 'merge');
+      return required.every(gate => approvedGate(task, gate) && gate.attempt_id === attemptId);
     },
     verifyLiveAttempt(input) { return live(input, input.requireRunning ? ['running'] : undefined) !== null; },
     liveAttempt(input) {
