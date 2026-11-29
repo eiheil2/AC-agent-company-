@@ -218,7 +218,7 @@ function approvalStatus(approval, now) {
  * refreshIntentPolicy authorizes the proposed epoch for the same payload and requires
  * fresh approval after an epoch change. Read methods can join the host's transaction.
  */
-export function createActionService(db, { authorize, verifyEvidence, clock = Date.now, onEvent } = {}) {
+export function createActionService(db, { authorize, verifyEvidence, clock = Date.now, onEvent, migrate = true } = {}) {
   if (!db || typeof db.exec !== 'function' || typeof db.prepare !== 'function' || typeof db.isTransaction !== 'boolean') {
     fail('INVALID_ACTION_CONFIG', 'A node:sqlite DatabaseSync connection is required');
   }
@@ -245,7 +245,7 @@ export function createActionService(db, { authorize, verifyEvidence, clock = Dat
     }
   }
 
-  write(() => db.exec(SCHEMA));
+  if (migrate) write(() => db.exec(SCHEMA));
   const now = () => wholeNumber(clock(), 'clock result');
   const get = (sql, ...values) => db.prepare(sql).get(...values);
   const all = (sql, ...values) => db.prepare(sql).all(...values);

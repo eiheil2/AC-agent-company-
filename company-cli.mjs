@@ -8,6 +8,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { createConsoleService } from './src/ac-console.mjs';
 import { createLocalConsoleServer } from './src/ac-console-web.mjs';
 import { createContextUsageService } from './src/ac-context-usage.mjs';
+import { createActionService } from './src/ac-actions.mjs';
+import { createActionReconciler } from './src/ac-action-reconciliation.mjs';
 import { createUsageService } from './src/ac-usage.mjs';
 import { once } from 'node:events';
 import { createPolicyService } from './src/ac-policy.mjs';
@@ -17,6 +19,7 @@ const help = `ac-company init --directory /absolute/control-dir --project PROJEC
 ac-company create-task --directory DIR --project PROJECT --as PRINCIPAL --task TASK --worker WORKER --objective TEXT --acceptance TEXT
 ac-company schedule --directory DIR --project PROJECT --as PRINCIPAL --task TASK --revision N --eligible-at EPOCH_MS --reason TEXT
 ac-company cancel --directory DIR --project PROJECT --as PRINCIPAL --task TASK --revision N --reason TEXT
+ac-company pending-actions --directory DIR --project PROJECT --as PRINCIPAL --task TASK
 ac-company mode --directory DIR --as ADMIN [--mode MODE --revision N --reason TEXT]
 ac-company backup --directory DIR --as ADMIN --backup-dir DIR --key-file FILE --reason TEXT
 ac-company restore-inspect --directory DIR --as ADMIN --backup-dir DIR --key-file FILE --backup-id ID --target-dir DIR
@@ -30,7 +33,7 @@ function usage(message) {
 const localCommands = new Set(['create-task', 'schedule', 'cancel', 'mode']);
 const backupCommands = new Set(['backup', 'restore-inspect']);
 const globalCommands = new Set(['mode', ...backupCommands]);
-const commands = new Set(['init', 'status', 'web', ...localCommands, ...backupCommands]);
+const commands = new Set(['init', 'status', 'web', 'pending-actions', ...localCommands, ...backupCommands]);
 
 function readBackupKey(value, { controlDirectory, backupDirectory, targetDirectory }) {
   if (!isAbsolute(value ?? '')) throw new Error('An absolute backup key file path is required');
@@ -148,7 +151,14 @@ try {
         });
         const actor = policy.bindActor(values.as);
         const input = { projectId: values.project };
-        if (command === 'web') {
+        if (command === 'pending-actions') {
+          if (!values.task) throw new Error('A task is required');
+          const actions = createActionService(db, { migrate: false });
+          const reconciliation = createActionReconciler(actions, {
+            authorize: request => policy.authorize({ ...request, domain: 'action_reconciliation' }),
+          });
+          console.log(JSON.stringify(reconciliation.list(actor, { ...input, taskId: values.task }), null, 2));
+        } else if (command === 'web') {
           const port = values.port ?? '0';
           if (values.task || !/^\d{1,5}$/.test(port) || Number(port) > 65535) throw new Error('Invalid console options');
           view.listTasks(actor, { ...input, limit: 1 });

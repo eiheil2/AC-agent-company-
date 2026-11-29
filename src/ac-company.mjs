@@ -25,12 +25,14 @@ import { createDecommissionService } from './ac-decommission.mjs';
 import { createDeletionImpactService } from './ac-deletion-impact.mjs';
 import { createConsolidationBridge } from './ac-consolidation.mjs';
 import { createMemoryProjectionService } from './ac-memory-projection.mjs';
+import { createActionReconciler } from './ac-action-reconciliation.mjs';
 
 /** Compose the AC services on one database owned by the trusted local host. */
 export function createCompanyControl(db, {
   authorize = () => false,
   verifyTaskEvidence,
   verifyActionEvidence,
+  actionReconciliation,
   verifySkillEvidence = () => false,
   verifyUsage = () => false,
   estimateActionBudget,
@@ -215,6 +217,10 @@ export function createCompanyControl(db, {
     },
     verifyEvidence: attestAction,
     onEvent: event => { tasks.appendExternalEvent(event); },
+  });
+  const reconciliation = createActionReconciler(actions, {
+    ...actionReconciliation,
+    authorize: request => findProject(request.taskId) === request.projectId && allow('action_reconciliation', request),
   });
   const workspaces = createWorkspaceService(db, {
     authorize(request) {
@@ -414,7 +420,7 @@ export function createCompanyControl(db, {
     };
   }
   return Object.freeze({
-    tasks, actions, workspaces, usage, console, evidence, meetings, releases, runtimeProfiles, contextUsage, contextSelection,
+    tasks, actions, reconciliation, workspaces, usage, console, evidence, meetings, releases, runtimeProfiles, contextUsage, contextSelection,
     providerDeletes, devices, runtime, memory, memoryConsolidation: consolidation,
     memoryProjections: withMemoryAuthority(projections), memoryDeletion: withMemoryAuthority(impact),
     agents, replicas, operating, decommission: teardown,
