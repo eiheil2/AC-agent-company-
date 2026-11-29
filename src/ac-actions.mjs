@@ -197,6 +197,19 @@ const OBSERVATION_FIELDS = `state, provider_operation_id AS providerOperationId,
   verification_method AS verificationMethod, error_class AS errorClass, observed_result_json AS resultJson,
   observed_at AS observedAt`;
 
+export function approvalStepUpTarget({ projectId, taskId, approvalId, intentId, normalizedArgsHash, policyEpoch, expiresAt }) {
+  text(projectId, 'projectId');
+  text(taskId, 'taskId');
+  text(approvalId, 'approvalId');
+  text(intentId, 'intentId');
+  if (typeof normalizedArgsHash !== 'string' || !/^[a-f0-9]{64}$/.test(normalizedArgsHash)) {
+    fail('INVALID_ACTION_INPUT', 'Expected an exact arguments hash');
+  }
+  wholeNumber(policyEpoch, 'policyEpoch');
+  wholeNumber(expiresAt, 'expiresAt', 1);
+  return hash(JSON.stringify(['ac-action-approval-v1', projectId, taskId, approvalId, intentId, normalizedArgsHash, policyEpoch, expiresAt]));
+}
+
 function approvalStatus(approval, now) {
   if (approval.consumedAt !== null) return 'consumed';
   if (approval.revokedAt !== null) return 'revoked';
@@ -414,33 +427,48 @@ export function createActionService(db, { authorize, verifyEvidence, clock = Dat
     });
   }
 
-  function approve({ approvalId, actor }) {
+  function matchApproval(approval, intent, expected) {
+    if (expected === undefined) return;
+    if (!expected || expected.projectId !== intent.projectId || expected.taskId !== intent.taskId ||
+        expected.normalizedArgsHash !== intent.normalizedArgsHash || expected.normalizedArgsHash !== approval.normalizedArgsHash ||
+        expected.policyEpoch !== approval.policyEpoch || expected.expiresAt !== approval.expiresAt) {
+      fail('APPROVAL_MISMATCH', 'Approval does not match the reviewed request');
+    }
+  }
+
+  function approve({ approvalId, actor, expected, reason, stepUpProof }) {
     return write(() => {
       const at = now();
       const approval = requireApproval(approvalId, at);
       const intent = requireIntent(approval.intentId);
-      gate('approve', actor, intent, at, { approval });
+      matchApproval(approval, intent, expected);
+      gate('approve', actor, intent, at, { approval, stepUpProof });
       if (approval.policyEpoch !== intent.policyEpoch) fail('APPROVAL_MISMATCH', 'Approval does not bind the current policy epoch');
       if (approval.state === 'expired') fail('APPROVAL_EXPIRED', 'Approval has expired');
       if (approval.state === 'approved') return approval;
       if (approval.state !== 'pending') fail('APPROVAL_UNAVAILABLE', `Approval is ${approval.state}`);
       requireDispatchable(intent);
-      run('UPDATE main.ac_action_approvals SET approved_at = ? WHERE approval_id = ?', at, approvalId);
-      emit('action.approval_granted', intent, at, { approvalId });
-      return requireApproval(approvalId, at);
+      const approvedAt = now();
+      if (approval.expiresAt <= approvedAt) fail('APPROVAL_EXPIRED', 'Approval has expired');
+      run('UPDATE main.ac_action_approvals SET approved_at = ? WHERE approval_id = ?', approvedAt, approvalId);
+      emit('action.approval_granted', intent, approvedAt, { approvalId, actorId: actor?.principal_id,
+        reasonHash: reason === undefined ? null : hash(text(reason, 'review reason', 512)) });
+      return requireApproval(approvalId, approvedAt);
     });
   }
 
-  function revokeApproval({ approvalId, actor }) {
+  function revokeApproval({ approvalId, actor, expected, reason }) {
     return write(() => {
       const at = now();
       const approval = requireApproval(approvalId, at);
       const intent = requireIntent(approval.intentId);
+      matchApproval(approval, intent, expected);
       gate('revokeApproval', actor, intent, at, { approval });
       if (approval.state === 'revoked') return approval;
       if (approval.state === 'consumed') fail('APPROVAL_UNAVAILABLE', 'Approval has already been consumed');
       run('UPDATE main.ac_action_approvals SET revoked_at = ? WHERE approval_id = ?', at, approvalId);
-      emit('action.approval_revoked', intent, at, { approvalId });
+      emit('action.approval_revoked', intent, at, { approvalId, actorId: actor?.principal_id,
+        reasonHash: reason === undefined ? null : hash(text(reason, 'review reason', 512)) });
       return requireApproval(approvalId, at);
     });
   }
@@ -547,6 +575,23 @@ export function createActionService(db, { authorize, verifyEvidence, clock = Dat
     return Object.freeze(rows.map(row => Object.freeze({ ...row })));
   }
 
+  function pendingApprovals({ projectId, taskId, actor, limit = 50 }) {
+    text(projectId, 'projectId');
+    text(taskId, 'taskId');
+    if (wholeNumber(limit, 'limit', 1) > 100) fail('INVALID_ACTION_INPUT', 'Approval page exceeds 100 entries');
+    const at = now();
+    const selector = { projectId, taskId };
+    gate('listPendingApprovals', actor, selector, at);
+    const rows = all(`SELECT a.approval_id AS approvalId, a.intent_id AS intentId,
+      a.normalized_args_hash AS normalizedArgsHash, a.policy_epoch AS policyEpoch,
+      a.expires_at AS expiresAt, a.approved_at AS approvedAt, i.logical_action AS logicalAction, i.risk
+      FROM main.ac_action_approvals AS a JOIN main.ac_action_intents AS i USING(intent_id)
+      WHERE i.project_id=? AND i.task_id=? AND a.expires_at>? AND a.revoked_at IS NULL AND a.consumed_at IS NULL
+      ORDER BY a.requested_at,a.approval_id LIMIT ?`, projectId, taskId, at, limit + 1);
+    return { entries: rows.slice(0, limit).map(({ approvedAt, ...entry }) => ({ ...entry, state: approvedAt === null ? 'pending' : 'approved' })),
+      more: rows.length > limit };
+  }
+
   function checkpointReferences(taskId) {
     text(taskId, 'taskId');
     if (!db.isTransaction) fail('INVALID_ACTION_CONFIG', 'Checkpoint references require a consistent database transaction');
@@ -569,7 +614,7 @@ export function createActionService(db, { authorize, verifyEvidence, clock = Dat
 
   return Object.freeze({
     createIntent, findIntent, getIntent, refreshIntentPolicy, getDispatch, requestApproval, approve, revokeApproval,
-    dispatch, markUnknown, recoveryBlockers, checkpointReferences,
+    dispatch, markUnknown, recoveryBlockers, checkpointReferences, pendingApprovals,
     getApproval: approvalId => readApproval(approvalId, now()),
     listApprovals: intentId => {
       const at = now();

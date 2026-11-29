@@ -20,6 +20,8 @@ ac-company create-task --directory DIR --project PROJECT --as PRINCIPAL --task T
 ac-company schedule --directory DIR --project PROJECT --as PRINCIPAL --task TASK --revision N --eligible-at EPOCH_MS --reason TEXT
 ac-company cancel --directory DIR --project PROJECT --as PRINCIPAL --task TASK --revision N --reason TEXT
 ac-company pending-actions --directory DIR --project PROJECT --as PRINCIPAL --task TASK
+ac-company pending-approvals --directory DIR --project PROJECT --as ADMIN --task TASK
+ac-company approve-action|revoke-action --directory DIR --project PROJECT --as ADMIN --task TASK --approval ID --args-hash HASH --policy-epoch N --expires-at EPOCH_MS --reason TEXT
 ac-company mode --directory DIR --as ADMIN [--mode MODE --revision N --reason TEXT]
 ac-company backup --directory DIR --as ADMIN --backup-dir DIR --key-file FILE --reason TEXT
 ac-company restore-inspect --directory DIR --as ADMIN --backup-dir DIR --key-file FILE --backup-id ID --target-dir DIR
@@ -30,10 +32,11 @@ function usage(message) {
   console.error(`${message}\n${help}`);
   process.exitCode = 2;
 }
-const localCommands = new Set(['create-task', 'schedule', 'cancel', 'mode']);
+const reviewCommands = new Set(['approve-action', 'revoke-action']);
+const localCommands = new Set(['create-task', 'schedule', 'cancel', 'mode', ...reviewCommands]);
 const backupCommands = new Set(['backup', 'restore-inspect']);
 const globalCommands = new Set(['mode', ...backupCommands]);
-const commands = new Set(['init', 'status', 'web', 'pending-actions', ...localCommands, ...backupCommands]);
+const commands = new Set(['init', 'status', 'web', 'pending-actions', 'pending-approvals', ...localCommands, ...backupCommands]);
 
 function readBackupKey(value, { controlDirectory, backupDirectory, targetDirectory }) {
   if (!isAbsolute(value ?? '')) throw new Error('An absolute backup key file path is required');
@@ -89,6 +92,19 @@ function executeLocalCommand(db, command, flags) {
   }
   const taskId = flags.task;
   if (!taskId) throw new Error('A task is required');
+  if (reviewCommands.has(command)) {
+    const approvalId = flags.approval;
+    const normalizedArgsHash = flags['args-hash'];
+    if (!approvalId || !/^[0-9a-f]{64}$/.test(normalizedArgsHash ?? '') || !flags.reason) {
+      throw new Error('Supply the approval ID, reviewed arguments hash, and reason');
+    }
+    const input = { actor, approvalId, reason: flags.reason, expected: {
+      projectId: flags.project, taskId, normalizedArgsHash,
+      policyEpoch: inputInteger(flags['policy-epoch'], 'policy epoch'),
+      expiresAt: inputInteger(flags['expires-at'], 'approval expiration', 1),
+    } };
+    return command === 'approve-action' ? control.actions.approve(input) : control.actions.revokeApproval(input);
+  }
   if (command === 'create-task') {
     return control.tasks.createTask(actor, { taskId, projectId: flags.project, assigneeAgentId: flags.worker,
       objective: flags.objective, acceptanceRef: flags.acceptance, configVersion: 1, capabilityCeilingRef: 'local-review', memoryMode: 'no_memory' });
@@ -110,6 +126,8 @@ try {
     revision: { type: 'string' }, 'eligible-at': { type: 'string' }, mode: { type: 'string' },
     'backup-dir': { type: 'string' }, 'key-file': { type: 'string' },
     'backup-id': { type: 'string' }, 'target-dir': { type: 'string' },
+    approval: { type: 'string' }, 'args-hash': { type: 'string' },
+    'policy-epoch': { type: 'string' }, 'expires-at': { type: 'string' },
   } });
   const [command] = positionals;
   if (values.help || positionals.length === 0) {
@@ -151,7 +169,11 @@ try {
         });
         const actor = policy.bindActor(values.as);
         const input = { projectId: values.project };
-        if (command === 'pending-actions') {
+        if (command === 'pending-approvals') {
+          if (!values.task) throw new Error('A task is required');
+          const actions = createActionService(db, { migrate: false, authorize: request => policy.authorize({ ...request, domain: 'actions' }) });
+          console.log(JSON.stringify(actions.pendingApprovals({ ...input, actor, taskId: values.task }), null, 2));
+        } else if (command === 'pending-actions') {
           if (!values.task) throw new Error('A task is required');
           const actions = createActionService(db, { migrate: false });
           const reconciliation = createActionReconciler(actions, {

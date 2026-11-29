@@ -743,8 +743,9 @@ export function createTaskService(db, options = {}) {
         fail('STATE', 'External event does not match an actionable task');
       }
       const details = { intentId: input.intentId, dispatchId: input.dispatchId ?? null, approvalId: input.approvalId ?? null,
-        state: input.state ?? null, attemptId: input.attemptId ?? null, fence: input.fence ?? null };
-      return event(task, text(input.type, 'event type', 128), 'action-ledger', details);
+        state: input.state ?? null, attemptId: input.attemptId ?? null, fence: input.fence ?? null,
+        ...(input.reasonHash ? { reasonHash: input.reasonHash } : {}) };
+      return event(task, text(input.type, 'event type', 128), input.actorId ? actorId({ principal_id: input.actorId }) : 'action-ledger', details);
     },
   });
 }

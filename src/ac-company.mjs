@@ -1,5 +1,5 @@
 import { createTaskService } from './ac-tasks.mjs';
-import { createActionService } from './ac-actions.mjs';
+import { approvalStepUpTarget, createActionService } from './ac-actions.mjs';
 import { createPresetService } from './ac-presets.mjs';
 import { createSkillService } from './ac-skills.mjs';
 import { createWorkspaceService } from './ac-workspaces.mjs';
@@ -35,6 +35,7 @@ export function createCompanyControl(db, {
   authorize = () => false,
   verifyTaskEvidence,
   verifyActionEvidence,
+  verifyActionApprovalStepUp = () => false,
   actionReconciliation,
   verifySecurityIncident = () => false,
   verifySkillEvidence = () => false,
@@ -224,10 +225,14 @@ export function createCompanyControl(db, {
     clock,
     authorize(request) {
       const { intent, operation, actor, dispatch } = request;
-      if (findProject(intent.taskId) !== intent.projectId) return false;
-      if (operation === 'dispatch' && (!actor?.agentId || !tasks.verifyLiveAttempt({ taskId: intent.taskId,
-        attemptId: dispatch.attemptId, agentId: actor.agentId, fence: dispatch.fence, requireRunning: true }))) return false;
+      const task = db.prepare('SELECT project_id,risk_level FROM ac_task WHERE task_id=?').get(intent.taskId);
+      if (!task || task.project_id !== intent.projectId) return false;
+      if (operation === 'dispatch' && ((task.risk_level === 'elevated' || intent.risk === 'elevated') && !request.approval ||
+        !actor?.agentId || !tasks.verifyLiveAttempt({ taskId: intent.taskId, attemptId: dispatch.attemptId,
+          agentId: actor.agentId, fence: dispatch.fence, requireRunning: true }))) return false;
       if (!allow('actions', request)) return false;
+      if (operation === 'approve' && request.approval.state === 'pending' &&
+          (task.risk_level === 'elevated' || intent.risk === 'elevated') && verifyActionApprovalStepUp(request) !== true) return false;
       if (operation === 'dispatch' && estimateActionBudget) {
         const estimate = estimateActionBudget(request);
         if (estimate !== null) {
@@ -511,6 +516,14 @@ export function createManagedCompany(db, {
     authorize: policy.authorize,
     authorizeNormalized: policy.authorizeTrustedIdentity,
     authenticateActor: policy.isAuthenticated,
+    verifyActionApprovalStepUp: services.verifyActionApprovalStepUp ?? (request => {
+      const { actor, intent, approval, stepUpProof } = request;
+      if (!accounts || !stepUpProof || typeof stepUpProof !== 'object') return false;
+      const targetHash = approvalStepUpTarget({ ...approval, projectId: intent.projectId, taskId: intent.taskId });
+      const verified = accounts.consumeStepUp({ sessionToken: stepUpProof.sessionToken, proofToken: stepUpProof.proofToken,
+        action: 'approve-action', targetHash });
+      return verified.accountId === actor.principal_id;
+    }),
     runtimeInvocation: runtimeInvocation && { ...runtimeInvocation, getPolicyEpoch: policy.getEpoch },
     artifactLinks: artifactLinks && { ...artifactLinks, policyEpoch: policy.getEpoch },
     decommission: decommission && { ...decommission,

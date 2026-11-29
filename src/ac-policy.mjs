@@ -17,7 +17,7 @@ const ownedTaskActions = new Set(['start', 'renew_lease', 'execution_checkpoint'
 const ownedWorkspaceActions = new Set(['readFile', 'writeFiles', 'submitPatch']);
 const adminOnly = new Map([
   ['tasks', new Set(['gate:approval', 'gate:safety', 'gate:merge', 'emergency_stop', 'clear_emergency_stop'])],
-  ['actions', new Set(['approve', 'revokeApproval', 'resolvePostExecution'])],
+  ['actions', new Set(['approve', 'revokeApproval', 'listPendingApprovals', 'resolvePostExecution'])],
   ['workspaces', new Set(['initializeProject', 'mergePatch'])],
   ['skills', new Set(['approve'])],
   ['runtime_profiles', new Set(['publish_version', 'rollback_version', 'record_drift'])],
