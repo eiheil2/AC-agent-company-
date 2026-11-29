@@ -20,6 +20,7 @@ import { createReleaseService } from './ac-releases.mjs';
 import { createTaskMemoryBridge } from './ac-task-memory.mjs';
 import { createAgentProfileService } from './ac-agent-profiles.mjs';
 import { createBackupReplicaService } from './ac-backup-replicas.mjs';
+import { createOperatingModeService } from './ac-operating-mode.mjs';
 
 /** Compose the AC services on one database owned by the trusted local host. */
 export function createCompanyControl(db, {
@@ -50,8 +51,13 @@ export function createCompanyControl(db, {
   clock = Date.now,
 } = {}) {
   assertWritableControlDatabase(db);
-  const allow = (domain, request) => authorize({ ...request, domain }) === true;
-  const allowNormalized = (domain, request) => authorizeNormalized({ ...request, domain }) === true;
+  const operating = createOperatingModeService(db, {
+    clock,
+    authorize: request => authorize({ ...request, domain: 'operating_mode' }),
+    onChange: request => tasks.applyOperatingMode(request),
+  });
+  const allow = (domain, request) => operating.allows(domain, request) && authorize({ ...request, domain }) === true;
+  const allowNormalized = (domain, request) => operating.allows(domain, request) && authorizeNormalized({ ...request, domain }) === true;
   const findProject = taskId => db.prepare('SELECT project_id FROM ac_task WHERE task_id=?').get(taskId)?.project_id;
   function requireActor(actor) {
     if (!actor?.principal_id || authenticateActor(actor) !== true) {
@@ -98,6 +104,7 @@ export function createCompanyControl(db, {
     })),
     verifyEvidence: verifyTaskEvidence ?? verifyTaskRecord,
     verifyRuntimePause,
+    canDispatch: () => operating.allows('tasks', { action: 'lease' }),
     recoveryBlockers: taskId => actions.recoveryBlockers(taskId),
     onLease({ attempt }) {
       if (attempt.preset_id === null) return true;
@@ -231,7 +238,8 @@ export function createCompanyControl(db, {
   const providerDeletes = providerDeletion ? createProviderDeletionService(db, {
     ...providerDeletion,
     clock,
-    authorize: request => authenticateActor(request.actor) === true && providerDeletion.authorize?.(request) === true,
+    authorize: request => operating.allows('provider_deletes', request) && authenticateActor(request.actor) === true &&
+      providerDeletion.authorize?.(request) === true,
   }) : null;
   const memory = memoryStore ? createTaskMemoryBridge(db, { tasks, store: memoryStore,
     authorize: request => allow('memory', request),
@@ -239,7 +247,8 @@ export function createCompanyControl(db, {
   const devices = deviceAuth ? createDeviceAuth(db, {
     ...deviceAuth,
     clock,
-    authorize: request => (!request.actor || authenticateActor(request.actor) === true) && deviceAuth.authorize?.(request) === true,
+    authorize: request => operating.allows('devices', request) && (!request.actor || authenticateActor(request.actor) === true) &&
+      deviceAuth.authorize?.(request) === true,
   }) : null;
   const runtime = runtimeInvocation ? createRuntimeInvocationService({ tasks, actions }, {
     ...runtimeInvocation,
@@ -277,7 +286,7 @@ export function createCompanyControl(db, {
     };
   }
   return Object.freeze({
-    tasks, actions, workspaces, usage, console, evidence, meetings, releases, runtimeProfiles, contextUsage, contextSelection, providerDeletes, devices, runtime, memory, agents, replicas,
+    tasks, actions, workspaces, usage, console, evidence, meetings, releases, runtimeProfiles, contextUsage, contextSelection, providerDeletes, devices, runtime, memory, agents, replicas, operating,
     skills: checked(skills), collaboration: checked(collaboration, ({ principal_id, task_id }) => ({ principal_id, task_id })),
     presets: Object.freeze(presetOperations),
     bindContextVerifier(actor, { taskId, attemptId, fence }) {

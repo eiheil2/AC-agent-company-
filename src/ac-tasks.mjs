@@ -76,7 +76,7 @@ export function migrateTasks(db) {
 export function createTaskService(db, options = {}) {
   migrateTasks(db);
   const { authorize = () => false, verifyEvidence = () => false, recoveryBlockers = () => undefined,
-    onLease = () => true, verifyRuntimePause = () => false, clock = Date.now } = options;
+    onLease = () => true, verifyRuntimePause = () => false, canDispatch = () => true, clock = Date.now } = options;
   const now = () => {
     const time = clock();
     if (!Number.isSafeInteger(time) || time < 0) fail('INVALID_CLOCK', 'Task clock must return epoch milliseconds');
@@ -142,6 +142,7 @@ export function createTaskService(db, options = {}) {
   function blockers(task) {
     if (stopped()) return ['emergency_stop'];
     const result = [];
+    if (canDispatch() !== true) result.push('operating_mode');
     if (task.next_eligible_at > now()) result.push('not_due');
     if (!dependenciesSatisfied(task.task_id)) result.push('dependency');
     if (gates(task.task_id).some(gate => gate.phase === 'start' && gate.decision !== 'approved')) result.push('start_gate');
@@ -512,6 +513,23 @@ export function createTaskService(db, options = {}) {
         return taskView(mutate(task, { state: 'waiting_review', fence: task.fence + 1, result_artifacts: toJson(artifacts) },
           'review_requested', id, { attemptId: attempt.attempt_id, artifactRefs: artifacts }));
       });
+    },
+    /** Apply the operating restriction in the transaction that records the mode change. */
+    applyOperatingMode({ actor, mode }) {
+      if (!db.isTransaction) fail('STATE', 'Operating mode must be recorded atomically');
+      const principal = actorId(actor);
+      const dispatchable = mode === 'normal' || mode === 'efficiency';
+      if (!dispatchable) {
+        const running = db.prepare("SELECT * FROM ac_task WHERE state IN ('leased','running','pausing')").all();
+        for (const task of running) {
+          const attempt = getAttempt(task.current_attempt_id);
+          expire(attempt, 'operating_mode');
+          mutate(task, { state: 'unknown', fence: task.fence + 1, blocked_reason: 'operating_mode' },
+            'attempt_fenced_by_mode', principal, { attemptId: attempt.attempt_id, mode });
+        }
+      }
+      const pending = db.prepare("SELECT * FROM ac_task WHERE state IN ('ready','blocked')").all();
+      for (const task of pending) refresh(task, principal);
     },
     emergencyStop(actor, { reason }) {
       return tx(() => {

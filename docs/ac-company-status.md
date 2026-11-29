@@ -43,7 +43,7 @@ node company-cli.mjs create-task --directory /absolute/ac-control --project agen
 node company-cli.mjs status --directory /absolute/ac-control --project agent-company --as operator --task regression
 ```
 
-任务调度和取消接受精确修订号。使用 `node company-cli.mjs --help` 查看参数。插件通过宿主绑定使用独立的记忆权限。此 CLI 使用项目控制库。
+任务调度和取消接受精确修订号。`mode` 查看全局运行模式，设置模式时提供当前模式修订号和原因。进入维护、受限或应急模式会更新执行代次并保留对账记录。使用 `node company-cli.mjs --help` 查看参数。插件通过宿主绑定使用独立的记忆权限。此 CLI 使用项目控制库。
 
 ## 交付状态
 

@@ -15,6 +15,7 @@ const help = `ac-company init --directory /absolute/control-dir --project PROJEC
 ac-company create-task --directory DIR --project PROJECT --as PRINCIPAL --task TASK --worker WORKER --objective TEXT --acceptance TEXT
 ac-company schedule --directory DIR --project PROJECT --as PRINCIPAL --task TASK --revision N --eligible-at EPOCH_MS --reason TEXT
 ac-company cancel --directory DIR --project PROJECT --as PRINCIPAL --task TASK --revision N --reason TEXT
+ac-company mode --directory DIR --as ADMIN [--mode MODE --revision N --reason TEXT]
 ac-company status --directory DIR --project PROJECT --as PRINCIPAL [--task TASK]
 ac-company web --directory DIR --project PROJECT --as PRINCIPAL [--port 0]
 Local web password comes from AC_COMPANY_CONSOLE_PASSWORD.`;
@@ -22,7 +23,7 @@ function usage(message) {
   console.error(`${message}\n${help}`);
   process.exitCode = 2;
 }
-const localCommands = new Set(['create-task', 'schedule', 'cancel']);
+const localCommands = new Set(['create-task', 'schedule', 'cancel', 'mode']);
 const commands = new Set(['init', 'status', 'web', ...localCommands]);
 
 function inputInteger(value, name, minimum = 0) {
@@ -34,6 +35,11 @@ function inputInteger(value, name, minimum = 0) {
 function executeLocalCommand(db, command, flags) {
   const { policy, control } = createManagedCompany(db);
   const actor = policy.bindActor(flags.as);
+  if (command === 'mode') {
+    if (!flags.mode) return control.operating.current(actor);
+    return control.operating.set(actor, { mode: flags.mode,
+      expectedRevision: inputInteger(flags.revision, 'mode revision'), reason: flags.reason });
+  }
   const taskId = flags.task;
   if (!taskId) throw new Error('A task is required');
   if (command === 'create-task') {
@@ -54,12 +60,12 @@ try {
     directory: { type: 'string' }, project: { type: 'string' }, as: { type: 'string' },
     task: { type: 'string' }, port: { type: 'string' }, help: { type: 'boolean' },
     worker: { type: 'string' }, reason: { type: 'string' }, objective: { type: 'string' }, acceptance: { type: 'string' },
-    revision: { type: 'string' }, 'eligible-at': { type: 'string' },
+    revision: { type: 'string' }, 'eligible-at': { type: 'string' }, mode: { type: 'string' },
   } });
   const [command] = positionals;
   if (values.help || positionals.length === 0) {
     console.log(help);
-  } else if (!commands.has(command) || positionals.length !== 1 || !values.project || !values.as) {
+  } else if (!commands.has(command) || positionals.length !== 1 || (command !== 'mode' && !values.project) || !values.as) {
     usage('Supply a command, project and principal');
   } else if (command === 'init') {
     const result = initializeLocalCompany({ directory: values.directory, projectId: values.project,

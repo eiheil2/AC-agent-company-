@@ -6,7 +6,7 @@ const SCAN_LIMIT = 200;
 const PAGE_LIMIT = 100;
 const CURSOR_PAYLOAD_BYTES = 129;
 const CURSOR_LENGTH = Math.ceil((12 + CURSOR_PAYLOAD_BYTES + 16) * 4 / 3);
-const BLOCKERS = new Set(['emergency_stop', 'dependency', 'start_gate', 'assignee_policy', 'not_due']);
+const BLOCKERS = new Set(['emergency_stop', 'dependency', 'start_gate', 'assignee_policy', 'not_due', 'operating_mode']);
 const LEDGER_TABLES = ['ac_action_intents', 'ac_action_dispatches', 'ac_action_observations', 'ac_action_approvals'];
 const TASK_COLUMNS = `task_id,project_id,revision,state,assignee_agent_id,memory_mode,risk_level,
   config_version,blocked_reason,current_attempt_id,current_checkpoint_id,fence,created_at`;
