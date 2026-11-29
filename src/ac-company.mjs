@@ -70,10 +70,23 @@ export function createCompanyControl(db, {
     requireActor(actor);
     return operation(normalize(actor), ...args);
   }])));
+  const gateActors = new WeakSet();
   const evidence = createEvidenceService(db, { clock, authorize: request => {
     const { projectId, taskId } = request.binding;
-    return findProject(taskId) === projectId && allow('evidence', { ...request, action: request.operation, projectId, taskId });
+    const evidenceAccess = { ...request, action: request.operation, projectId, taskId };
+    if (findProject(taskId) !== projectId) return false;
+    if (request.operation === 'reattest' && gateActors.has(request.actor)) return allowNormalized('evidence', evidenceAccess);
+    return allow('evidence', evidenceAccess);
   } });
+  function recheckGate({ task, gate }) {
+    if (!gate.decided_by || !gate.evidence_ref || !Number.isSafeInteger(gate.attested_revision)) return false;
+    const actor = { principal_id: gate.decided_by };
+    if (!allowNormalized('tasks', { action: `gate:${gate.gate}`, actor, task })) return false;
+    gateActors.add(actor);
+    return evidence.reattest(actor, { evidenceRef: gate.evidence_ref, binding: { kind: 'gate',
+      projectId: task.project_id, taskId: task.task_id, taskRevision: gate.attested_revision,
+      attemptId: gate.attested_attempt_id, gate: gate.gate, decision: 'approved' } });
+  }
   function verifyTaskRecord(request) {
     const { actor, task, operation, gate, decision, evidenceRef, checkpoint, attempt, artifactRefs } = request;
     const scope = { projectId: task.project_id, taskId: task.task_id };
@@ -103,6 +116,7 @@ export function createCompanyControl(db, {
       projectId: request.task.project_id, agentId: request.agentId, configVersion: request.task.config_version,
     })),
     verifyEvidence: verifyTaskEvidence ?? verifyTaskRecord,
+    isGateCurrent: verifyTaskEvidence ? undefined : recheckGate,
     verifyRuntimePause,
     canDispatch: () => operating.allows('tasks', { action: 'lease' }),
     recoveryBlockers: taskId => actions.recoveryBlockers(taskId),

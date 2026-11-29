@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-import { join } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { closeSync, constants, fstatSync, openSync, readFileSync, realpathSync } from 'node:fs';
 import { createManagedCompany } from './src/ac-company.mjs';
 import { checkControlDirectory, initializeLocalCompany } from './src/ac-local-setup.mjs';
 import { parseArgs } from 'node:util';
@@ -9,13 +10,15 @@ import { createLocalConsoleServer } from './src/ac-console-web.mjs';
 import { createContextUsageService } from './src/ac-context-usage.mjs';
 import { once } from 'node:events';
 import { createPolicyService } from './src/ac-policy.mjs';
-import { assertWritableControlDatabase } from './src/ac-control-backup.mjs';
+import { assertWritableControlDatabase, createControlBackupService } from './src/ac-control-backup.mjs';
 
 const help = `ac-company init --directory /absolute/control-dir --project PROJECT --as ADMIN --worker WORKER --reason TEXT
 ac-company create-task --directory DIR --project PROJECT --as PRINCIPAL --task TASK --worker WORKER --objective TEXT --acceptance TEXT
 ac-company schedule --directory DIR --project PROJECT --as PRINCIPAL --task TASK --revision N --eligible-at EPOCH_MS --reason TEXT
 ac-company cancel --directory DIR --project PROJECT --as PRINCIPAL --task TASK --revision N --reason TEXT
 ac-company mode --directory DIR --as ADMIN [--mode MODE --revision N --reason TEXT]
+ac-company backup --directory DIR --as ADMIN --backup-dir DIR --key-file FILE --reason TEXT
+ac-company restore-inspect --directory DIR --as ADMIN --backup-dir DIR --key-file FILE --backup-id ID --target-dir DIR
 ac-company status --directory DIR --project PROJECT --as PRINCIPAL [--task TASK]
 ac-company web --directory DIR --project PROJECT --as PRINCIPAL [--port 0]
 Local web password comes from AC_COMPANY_CONSOLE_PASSWORD.`;
@@ -24,7 +27,47 @@ function usage(message) {
   process.exitCode = 2;
 }
 const localCommands = new Set(['create-task', 'schedule', 'cancel', 'mode']);
-const commands = new Set(['init', 'status', 'web', ...localCommands]);
+const backupCommands = new Set(['backup', 'restore-inspect']);
+const globalCommands = new Set(['mode', ...backupCommands]);
+const commands = new Set(['init', 'status', 'web', ...localCommands, ...backupCommands]);
+
+function readBackupKey(value, { controlDirectory, backupDirectory, targetDirectory }) {
+  if (!isAbsolute(value ?? '')) throw new Error('An absolute backup key file path is required');
+  const path = resolve(value);
+  if (realpathSync(dirname(path)) !== dirname(path)) throw new Error('Backup key directory must resolve directly');
+  for (const store of [controlDirectory, backupDirectory, targetDirectory].filter(Boolean)) {
+    const directory = resolve(store);
+    if (path === directory || path.startsWith(`${directory}/`)) throw new Error('Store the backup key outside data and backup directories');
+  }
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size !== 32 || stat.nlink !== 1 || (stat.mode & 0o077) !== 0 ||
+      (process.getuid && stat.uid !== process.getuid())) throw new Error('Expected a private 32-byte backup key file');
+    const key = readFileSync(fd);
+    if (key.length !== 32) throw new Error('Invalid backup key size');
+    return key;
+  } finally { closeSync(fd); }
+}
+
+function executeBackupCommand(db, directory, command, flags) {
+  const policy = createPolicyService(db, { migrate: false });
+  const actor = policy.bindActor(flags.as);
+  if (!policy.isHumanAdmin(actor)) throw new Error('An active local administrator is required');
+  const backupDirectory = flags['backup-dir'];
+  const targetDirectory = flags['target-dir'];
+  const key = readBackupKey(flags['key-file'], { controlDirectory: directory, backupDirectory, targetDirectory });
+  try {
+    const service = createControlBackupService({ db, backupDirectory, key,
+      authorize: ({ actor: callingActor }) => policy.isHumanAdmin(callingActor),
+    });
+    if (command === 'backup') {
+      const backup = service.createBackup(actor, { reason: flags.reason });
+      return { backupId: backup.backupId, directory: backup.directory, snapshot: backup.manifest.snapshot };
+    }
+    return service.verifyRestore(actor, { backupId: flags['backup-id'], targetDirectory });
+  } finally { key.fill(0); }
+}
 
 function inputInteger(value, name, minimum = 0) {
   if (typeof value !== 'string' || !/^\d{1,16}$/.test(value)) throw new Error(`Invalid ${name}`);
@@ -61,11 +104,13 @@ try {
     task: { type: 'string' }, port: { type: 'string' }, help: { type: 'boolean' },
     worker: { type: 'string' }, reason: { type: 'string' }, objective: { type: 'string' }, acceptance: { type: 'string' },
     revision: { type: 'string' }, 'eligible-at': { type: 'string' }, mode: { type: 'string' },
+    'backup-dir': { type: 'string' }, 'key-file': { type: 'string' },
+    'backup-id': { type: 'string' }, 'target-dir': { type: 'string' },
   } });
   const [command] = positionals;
   if (values.help || positionals.length === 0) {
     console.log(help);
-  } else if (!commands.has(command) || positionals.length !== 1 || (command !== 'mode' && !values.project) || !values.as) {
+  } else if (!commands.has(command) || positionals.length !== 1 || (!globalCommands.has(command) && !values.project) || !values.as) {
     usage('Supply a command, project and principal');
   } else if (command === 'init') {
     const result = initializeLocalCompany({ directory: values.directory, projectId: values.project,
@@ -81,7 +126,9 @@ try {
       if (db.prepare("SELECT COUNT(*) AS total FROM main.sqlite_schema WHERE type='table' AND name IN ('ac_task','ac_policy_clock')").get().total !== 2) {
         throw new Error('An initialized AC control database is required');
       }
-      if (mutation) {
+      if (backupCommands.has(command)) {
+        console.log(JSON.stringify(executeBackupCommand(db, directory, command, values), null, 2));
+      } else if (mutation) {
         db.exec('PRAGMA busy_timeout=3000; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL');
         console.log(JSON.stringify(executeLocalCommand(db, command, values), null, 2));
       } else {

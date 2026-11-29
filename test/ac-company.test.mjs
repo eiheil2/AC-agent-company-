@@ -5,6 +5,7 @@ import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createCompanyControl } from '../src/ac-company.mjs';
+import { sha256EvidenceValue } from '../src/ac-evidence.mjs';
 import { OperationalStore } from '../src/operations.mjs';
 
 const operator = { principal_id: 'operator' };
@@ -115,4 +116,36 @@ test('the memory plugin rebuilds authorized context without advancing task facts
   time.value += 50;
   assert.throws(() => memory.rebuildContext(identity, modelInput), { code: 'CHECKPOINT_UNVERIFIED' });
   assert.deepEqual(current(control), before);
+});
+
+test('a revoked acceptance attestation blocks a previously ready successor', t => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  const reviewer = { principal_id: 'independent-reviewer' };
+  const control = createCompanyControl(db, {
+    authorize: ({ actor, action }) => action === 'assignee_eligible' || [operator, worker, reviewer].includes(actor),
+    authorizeNormalized: ({ actor, action }) => actor.principal_id === reviewer.principal_id && ['gate:acceptance', 'reattest'].includes(action),
+  });
+  const created = control.tasks.createTask(operator, taskInput);
+  const successor = control.tasks.createTask(operator, { ...taskInput, taskId: 'successor' });
+  control.tasks.addDependency(operator, { taskId: 'successor', expectedRevision: successor.revision,
+    predecessorId: taskId, requiredArtifacts: ['test-report'] });
+  control.tasks.refreshReadiness(operator, revision(created));
+  const binding = start(control, lease(control));
+  const files = [{ name: 'proof.txt', content: 'verified evidence' }];
+  const scope = { projectId, taskId, attemptId: binding.attemptId };
+  const artifactRefs = ['test-report'];
+  control.evidence.record(operator, { files, binding: { ...scope, kind: 'artifact_manifest',
+    fence: binding.fence, taskRevision: current(control).revision, manifestHash: sha256EvidenceValue(artifactRefs) } });
+  const waiting = control.tasks.submitForReview(worker, { ...binding, ...revision(current(control)), artifactRefs });
+  const evidenceBinding = { ...scope, kind: 'gate', taskRevision: waiting.revision, gate: 'acceptance', decision: 'approved' };
+  const { evidenceRef } = control.evidence.record(reviewer, { files, binding: evidenceBinding });
+  const accepted = control.tasks.decideGate(reviewer, { ...revision(waiting), gate: 'acceptance', decision: 'approved', evidenceRef });
+  assert.equal(accepted.state, 'completed');
+  const prior = control.tasks.getTask(operator, { taskId: 'successor' });
+  assert.equal(prior.state, 'ready');
+  control.evidence.revoke(reviewer, { evidenceRef, binding: evidenceBinding, reason: 'Result evidence was withdrawn' });
+  assert.throws(() => control.tasks.lease(operator, { taskId: 'successor', expectedRevision: prior.revision,
+    runtimeId: 'local', adapterVersion: '1' }), { code: 'GATE' });
+  assert.deepEqual(control.tasks.getTask(operator, { taskId: 'successor' }).scheduling_blockers, ['dependency']);
 });

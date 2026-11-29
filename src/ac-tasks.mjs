@@ -21,6 +21,18 @@ const settled = new Set(['completed', 'cancelled', 'failed']);
 export const TASK_GATE_TYPES = Object.freeze(['safety', 'budget', 'approval', 'acceptance', 'review', 'merge']);
 
 export function migrateTasks(db) {
+  const nested = db.isTransaction;
+  db.exec(nested ? 'SAVEPOINT ac_task_schema' : 'BEGIN IMMEDIATE');
+  try {
+    installTaskSchema(db);
+    db.exec(nested ? 'RELEASE ac_task_schema' : 'COMMIT');
+  } catch (error) {
+    db.exec(nested ? 'ROLLBACK TO ac_task_schema; RELEASE ac_task_schema' : 'ROLLBACK');
+    throw error;
+  }
+}
+
+function installTaskSchema(db) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS ac_task (
       task_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, parent_task_id TEXT REFERENCES ac_task(task_id),
@@ -69,6 +81,9 @@ export function migrateTasks(db) {
   if (!db.prepare('PRAGMA table_info(ac_task)').all().some(column => column.name === 'next_eligible_at')) {
     db.exec('ALTER TABLE ac_task ADD COLUMN next_eligible_at INTEGER NOT NULL DEFAULT 0 CHECK(next_eligible_at>=0)');
   }
+  const gateColumns = new Set(db.prepare('PRAGMA table_info(ac_task_gate)').all().map(column => column.name));
+  if (!gateColumns.has('attested_revision')) db.exec('ALTER TABLE ac_task_gate ADD COLUMN attested_revision INTEGER');
+  if (!gateColumns.has('attested_attempt_id')) db.exec('ALTER TABLE ac_task_gate ADD COLUMN attested_attempt_id TEXT');
   db.exec('CREATE INDEX IF NOT EXISTS ac_task_next_start ON ac_task(project_id,state,next_eligible_at,task_id)');
 }
 
@@ -76,7 +91,8 @@ export function migrateTasks(db) {
 export function createTaskService(db, options = {}) {
   migrateTasks(db);
   const { authorize = () => false, verifyEvidence = () => false, recoveryBlockers = () => undefined,
-    onLease = () => true, verifyRuntimePause = () => false, canDispatch = () => true, clock = Date.now } = options;
+    onLease = () => true, verifyRuntimePause = () => false, canDispatch = () => true,
+    isGateCurrent = () => true, clock = Date.now } = options;
   const now = () => {
     const time = clock();
     if (!Number.isSafeInteger(time) || time < 0) fail('INVALID_CLOCK', 'Task clock must return epoch milliseconds');
@@ -131,21 +147,25 @@ export function createTaskService(db, options = {}) {
     // CTE uses UNION over IDs, so downstream validation is bounded by persisted task count.
     const unmet = db.prepare(`WITH RECURSIVE ancestors(id) AS (
       SELECT ? UNION SELECT d.predecessor_id FROM ac_task_dependency d JOIN ancestors a ON a.id=d.successor_id
-    ) SELECT p.state,p.result_artifacts,d.required_artifacts FROM ancestors a
+    ) SELECT p.*,d.required_artifacts FROM ancestors a
       JOIN ac_task_dependency d ON d.successor_id=a.id JOIN ac_task p ON p.task_id=d.predecessor_id`).all(taskId);
     return unmet.every(dep => {
+      if (dep.state !== 'completed') return false;
+      const accepted = gates(dep.task_id).filter(gate => gate.phase === 'finish' || gate.phase === 'start');
+      if (!accepted.some(gate => gate.gate === 'acceptance') || accepted.some(gate => !approvedGate(dep, gate))) return false;
       const artifacts = new Set(parse(dep.result_artifacts));
-      return dep.state === 'completed' && parse(dep.required_artifacts).every(ref => artifacts.has(ref));
+      return parse(dep.required_artifacts).every(ref => artifacts.has(ref));
     });
   }
   const gates = taskId => db.prepare('SELECT * FROM ac_task_gate WHERE task_id=? ORDER BY gate').all(taskId);
+  const approvedGate = (task, gate) => gate.decision === 'approved' && isGateCurrent({ task: taskView(task), gate: { ...gate } }) === true;
   function blockers(task) {
     if (stopped()) return ['emergency_stop'];
     const result = [];
     if (canDispatch() !== true) result.push('operating_mode');
     if (task.next_eligible_at > now()) result.push('not_due');
     if (!dependenciesSatisfied(task.task_id)) result.push('dependency');
-    if (gates(task.task_id).some(gate => gate.phase === 'start' && gate.decision !== 'approved')) result.push('start_gate');
+    if (gates(task.task_id).some(gate => gate.phase === 'start' && !approvedGate(task, gate))) result.push('start_gate');
     if (authorize({ action: 'assignee_eligible', actor: null, task: taskView(task), agentId: task.assignee_agent_id }) !== true) result.push('assignee_policy');
     return result;
   }
@@ -323,8 +343,8 @@ export function createTaskService(db, options = {}) {
         const ref = text(evidenceRef, 'Gate evidence reference', 512);
         checkEvidence('gate', { actor, task: taskView(task), gate, decision, evidenceRef: ref });
         const attemptId = rule.phase === 'finish' ? task.current_attempt_id : null;
-        db.prepare('UPDATE ac_task_gate SET decision=?,evidence_ref=?,decided_by=?,attempt_id=? WHERE task_id=? AND gate=?')
-          .run(decision, ref, id, attemptId, taskId, gate);
+        db.prepare(`UPDATE ac_task_gate SET decision=?,evidence_ref=?,decided_by=?,attempt_id=?,attested_revision=?,attested_attempt_id=?
+          WHERE task_id=? AND gate=?`).run(decision, ref, id, attemptId, task.revision, task.current_attempt_id, taskId, gate);
         const patch = {};
         if (gate === 'acceptance' && decision === 'approved') patch.state = 'completed';
         if (gate === 'acceptance' && task.state === 'completed' && decision === 'revoked') patch.state = 'waiting_review';
