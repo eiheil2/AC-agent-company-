@@ -12,7 +12,7 @@ const fail = (code, message) => { throw new PolicyError(code, message); };
 const identifier = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
 const validId = value => typeof value === 'string' && identifier.test(value);
 const positive = value => Number.isSafeInteger(value) && value > 0;
-const domains = new Set(['tasks', 'actions', 'workspaces', 'skills', 'presets', 'collaboration', 'console', 'evidence', 'usage', 'runtime_profiles', 'context_usage', 'context_selection', 'meetings', 'releases', 'memory', 'agent_profiles', 'backup_replicas', 'operating_mode', 'deletion_impact', 'memory_consolidation', 'memory_projection', 'action_reconciliation', 'task_security']);
+const domains = new Set(['tasks', 'actions', 'workspaces', 'skills', 'presets', 'collaboration', 'console', 'evidence', 'usage', 'runtime_profiles', 'context_usage', 'context_selection', 'meetings', 'releases', 'memory', 'agent_profiles', 'backup_replicas', 'operating_mode', 'deletion_impact', 'memory_consolidation', 'memory_projection', 'action_reconciliation', 'task_security', 'artifact_links']);
 const ownedTaskActions = new Set(['start', 'renew_lease', 'execution_checkpoint', 'context_execution', 'recovery_checkpoint', 'submit']);
 const ownedWorkspaceActions = new Set(['readFile', 'writeFiles', 'submitPatch']);
 const adminOnly = new Map([
@@ -258,7 +258,7 @@ export function createPolicyService(db, { clock = Date.now, verifyCapabilityCeil
       if (parent?.project_id !== target.projectId || !hasGrant(target.projectId, principalId, 'tasks', 'read', parent.task_id)) return false;
     }
     const isOwnedTaskWork = domain === 'memory' ||
-      (['deletion_impact', 'memory_consolidation', 'memory_projection'].includes(domain) && kind === 'agent') ||
+      (['deletion_impact', 'memory_consolidation', 'memory_projection', 'artifact_links'].includes(domain) && kind === 'agent') ||
       (domain === 'tasks' && ownedTaskActions.has(action)) ||
       (domain === 'workspaces' && ownedWorkspaceActions.has(action)) ||
       (domain === 'actions' && (action === 'dispatch' || (action === 'createIntent' && kind === 'agent'))) ||

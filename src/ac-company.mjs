@@ -28,6 +28,7 @@ import { createMemoryProjectionService } from './ac-memory-projection.mjs';
 import { createActionReconciler } from './ac-action-reconciliation.mjs';
 import { createTaskQuarantine } from './ac-task-quarantine.mjs';
 import { createAccountAuth } from './ac-account-auth.mjs';
+import { createArtifactLinkService } from './ac-artifact-links.mjs';
 
 /** Compose the AC services on one database owned by the trusted local host. */
 export function createCompanyControl(db, {
@@ -54,6 +55,7 @@ export function createCompanyControl(db, {
   agentProfiles,
   backupReplicas,
   memoryStore,
+  artifactLinks,
   deletionImpact,
   verifyDelegation = () => false,
   verifyResult = () => false,
@@ -68,7 +70,7 @@ export function createCompanyControl(db, {
     onChange: request => tasks.applyOperatingMode(request),
   });
   let quarantine;
-  const taskScopedDomains = new Set(['memory', 'memory_consolidation', 'memory_projection', 'context_usage', 'context_selection',
+  const taskScopedDomains = new Set(['memory', 'memory_consolidation', 'memory_projection', 'artifact_links', 'context_usage', 'context_selection',
     'skills', 'presets', 'collaboration', 'releases', 'workspaces']);
   function securityAllows(domain, request) {
     if (!quarantine || !taskScopedDomains.has(domain)) return true;
@@ -382,6 +384,10 @@ export function createCompanyControl(db, {
   const projections = memoryStore ? createMemoryProjectionService(memoryStore, {
     authorize: request => memoryAuthority('memory_projection', request),
   }) : null;
+  const downloads = artifactLinks && memoryStore ? createArtifactLinkService(memoryStore, {
+    ...artifactLinks,
+    authorize: request => memoryAuthority('artifact_links', request),
+  }) : null;
   const impact = deletionImpact && memoryStore ? createDeletionImpactService(memoryStore, {
     verifyExternalInventory: deletionImpact.verifyExternalInventory,
     authorize: request => memoryAuthority('deletion_impact', request) &&
@@ -445,6 +451,7 @@ export function createCompanyControl(db, {
     tasks, actions, reconciliation, security: quarantine, workspaces, usage, console, evidence, meetings, releases, runtimeProfiles, contextUsage, contextSelection,
     providerDeletes, devices, runtime, memory, memoryConsolidation: consolidation,
     memoryProjections: withMemoryAuthority(projections), memoryDeletion: withMemoryAuthority(impact),
+    artifactLinks: withMemoryAuthority(downloads),
     agents, replicas, operating, decommission: teardown,
     skills: checked(skills), collaboration: checked(collaboration, ({ principal_id, task_id }) => ({ principal_id, task_id })),
     presets: Object.freeze(presetOperations),
@@ -485,6 +492,7 @@ export function createManagedCompany(db, {
   runtimeInvocation,
   deviceAuth,
   accountAuth,
+  artifactLinks,
   decommission,
   ...services
 } = {}) {
@@ -504,6 +512,7 @@ export function createManagedCompany(db, {
     authorizeNormalized: policy.authorizeTrustedIdentity,
     authenticateActor: policy.isAuthenticated,
     runtimeInvocation: runtimeInvocation && { ...runtimeInvocation, getPolicyEpoch: policy.getEpoch },
+    artifactLinks: artifactLinks && { ...artifactLinks, policyEpoch: policy.getEpoch },
     decommission: decommission && { ...decommission,
       authorize: request => policy.isHumanAdmin(request.actor) && decommission.authorize?.(request) === true,
     },

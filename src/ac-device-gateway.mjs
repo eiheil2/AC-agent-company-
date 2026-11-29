@@ -3,6 +3,7 @@ import { createServer } from 'node:https';
 const id = '[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}';
 const projectRoute = new RegExp(`^/ac/v1/projects/(${id})/tasks(?:/(${id}))?$`);
 const emptyBody = Buffer.alloc(0);
+const downloadRoute = /^\/ac\/v1\/artifacts\/download\/[A-Za-z0-9_-]{43}\.[A-Za-z0-9_-]{43}$/;
 const accountCookie = '__Host-ac_account';
 const cookieAttributes = 'Path=/; Secure; HttpOnly; SameSite=Strict';
 const sessionTokenPattern = /^[A-Za-z0-9_-]{32,128}$/;
@@ -31,10 +32,11 @@ async function readJson(req) {
 }
 
 /** Serve the signed read-only API over TLS. Binding a public address requires host configuration. */
-export function createDeviceGateway({ tls, devices, console, issueActor, identifyEnrollment, ingressFor, accounts, browserOrigin }) {
+export function createDeviceGateway({ tls, devices, console, issueActor, identifyEnrollment, ingressFor, accounts, browserOrigin, downloadArtifact }) {
   if (!tls?.key || !tls.cert || !devices || !console || typeof issueActor !== 'function' || typeof ingressFor !== 'function' ||
       (!accounts && typeof identifyEnrollment !== 'function') ||
-      (accounts && ['login', 'authenticate', 'revokeSession'].some(method => typeof accounts[method] !== 'function'))) {
+      (accounts && ['login', 'authenticate', 'revokeSession'].some(method => typeof accounts[method] !== 'function')) ||
+      (downloadArtifact !== undefined && (!accounts || typeof downloadArtifact !== 'function'))) {
     throw new TypeError('Gateway configuration is incomplete');
   }
   let browserHost;
@@ -56,7 +58,7 @@ export function createDeviceGateway({ tls, devices, console, issueActor, identif
     return { sessionId: req.headers['x-ac-session'], requestId: req.headers['x-ac-request-id'],
       issuedAt: Number(issuedAt), method: req.method, target: req.url, body: emptyBody, signature: req.headers['x-ac-signature'] };
   }
-  const expectedError = new Set(['DENIED', 'AUTH_DENIED', 'UNAVAILABLE', 'NOT_FOUND', 'DEVICE_DENIED', 'DEVICE_AUTH_DENIED']);
+  const expectedError = new Set(['DENIED', 'AUTH_DENIED', 'UNAVAILABLE', 'NOT_FOUND', 'DEVICE_DENIED', 'DEVICE_AUTH_DENIED', 'DOWNLOAD_UNAVAILABLE']);
   return createServer({ ...tls, minVersion: 'TLSv1.2', requestTimeout: 5000, headersTimeout: 5000, maxHeaderSize: 4096 }, async (req, res) => {
     const target = req.url;
     const accountRoute = target === '/ac/account/login' || target === '/ac/account/logout';
@@ -114,6 +116,25 @@ export function createDeviceGateway({ tls, devices, console, issueActor, identif
         if (target === '/ac/device/challenge') result = devices.requestChallenge(ingress, input);
         if (target === '/ac/device/session') result = devices.authenticate(ingress, input);
         return send(res, 200, result);
+      }
+      if (downloadArtifact && req.method === 'GET' && downloadRoute.test(target)) {
+        if (Number(req.headers['content-length'] ?? 0) !== 0 || req.headers['transfer-encoding']) {
+          return send(res, 400, { error: 'invalid_request' });
+        }
+        const account = accounts.authenticate({ sessionToken: accountSession(req) });
+        const device = devices.authorizeRequest(ingressFor(req.socket, account.accountId), proof(req), {
+          requiredScope: 'artifact.download',
+        });
+        if (device.accountId !== account.accountId) return send(res, 404, { error: 'unavailable' });
+        const artifact = downloadArtifact({ account, device, path: target });
+        if (!Buffer.isBuffer(artifact?.data) || artifact.data.length > 16 * 1024 * 1024) {
+          return send(res, 404, { error: 'unavailable' });
+        }
+        res.writeHead(200, { 'content-type': 'application/octet-stream', 'cache-control': 'no-store',
+          'content-disposition': 'attachment; filename="artifact.bin"', 'content-length': artifact.data.length,
+          'x-content-type-options': 'nosniff', 'content-security-policy': "default-src 'none'; sandbox",
+          'referrer-policy': 'no-referrer' });
+        return res.end(artifact.data);
       }
       const matched = projectRoute.exec(target);
       if (!matched) return send(res, 404, { error: 'unavailable' });
