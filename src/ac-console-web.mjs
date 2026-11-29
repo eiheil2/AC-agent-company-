@@ -110,6 +110,13 @@ function renderDetail(view) {
   const pending = actions.counts ? Object.entries(actions.counts).map(([state, count]) => [label(state), count]) : [['外部动作', label(actions.status)]];
   if (actions.approvals) pending.push(['待审批', actions.approvals.pending], ['已批准待消费', actions.approvals.approved_unconsumed]);
   const usage = view.actual_memory_usage;
+  const cost = view.cost;
+  const costs = [['任务树成本', cost.status === 'recorded' ? '已记录' : label(cost.status)]];
+  for (const [unit, micros] of Object.entries(cost.known_micros_by_currency ?? {})) {
+    const amount = BigInt(micros);
+    costs.push([`${unit} 已知小计`, `${amount / 1_000_000n}.${(amount % 1_000_000n).toString().padStart(6, '0')}`]);
+  }
+  if (cost.unknown_records) costs.push(['金额未知的记录', cost.unknown_records]);
   const memory = usage.invocation_counts ? [['检索', usage.invocation_counts.retrieved], ['准备注入', usage.invocation_counts.prepared],
     ['交给传输层', usage.invocation_counts.handed_to_transport], ['供应商确认', usage.invocation_counts.provider_confirmed]] : [['实际记忆引用', label(usage.status)]];
   const rows = events.entries.map(item => `<tr><td>${esc(item.seq)}</td><td>${esc(item.type)}</td><td>${esc(item.task_revision)}</td><td>${esc(formatTime(item.at))}</td></tr>`).join('');
@@ -121,7 +128,7 @@ function renderDetail(view) {
     <section class="panel"><h2>执行检查点</h2>${cp ? fields([['编号', cp.checkpoint_id], ['事件水位', cp.event_watermark], ['当前复验', label(cp.current_verification)]]) : '<p class="muted">没有记录</p>'}</section>
     <section class="panel"><h2>外部动作</h2>${fields(pending)}</section>
     <section class="panel"><h2>验收门禁</h2>${gates.length ? fields(gates.map(gate => [label(gate.gate), label(gate.decision)])) : '<p class="muted">没有记录</p>'}</section>
-    <section class="panel"><h2>资源观测</h2>${fields([['总成本', label(view.cost.status)], ...memory])}</section>
+    <section class="panel"><h2>资源观测</h2>${fields([...costs, ...memory])}</section>
     </div><section class="panel"><h2>事件</h2><div class="scroll"><table><thead><tr><th>序号</th><th>类型</th><th>修订</th><th>时间 UTC</th></tr></thead><tbody>${rows}</tbody></table></div></section>
     ${events.next_after_seq != null ? `<footer><a href="${nav({ taskId: task.task_id, after: events.next_after_seq })}">更早页面之后的事件</a></footer>` : ''}`;
   return shell(task.task_id, task.project_id, body);

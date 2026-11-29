@@ -123,6 +123,7 @@ test('a revoked acceptance attestation blocks a previously ready successor', t =
   t.after(() => db.close());
   const reviewer = { principal_id: 'independent-reviewer' };
   const control = createCompanyControl(db, {
+    clock: () => 100,
     authorize: ({ actor, action }) => action === 'assignee_eligible' || [operator, worker, reviewer].includes(actor),
     authorizeNormalized: ({ actor, action }) => actor.principal_id === reviewer.principal_id && ['gate:acceptance', 'reattest'].includes(action),
   });

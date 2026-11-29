@@ -12,7 +12,7 @@ const fail = (code, message) => { throw new PolicyError(code, message); };
 const identifier = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
 const validId = value => typeof value === 'string' && identifier.test(value);
 const positive = value => Number.isSafeInteger(value) && value > 0;
-const domains = new Set(['tasks', 'actions', 'workspaces', 'skills', 'presets', 'collaboration', 'console', 'evidence', 'usage', 'runtime_profiles', 'context_usage', 'context_selection', 'meetings', 'releases', 'memory', 'agent_profiles', 'backup_replicas', 'operating_mode']);
+const domains = new Set(['tasks', 'actions', 'workspaces', 'skills', 'presets', 'collaboration', 'console', 'evidence', 'usage', 'runtime_profiles', 'context_usage', 'context_selection', 'meetings', 'releases', 'memory', 'agent_profiles', 'backup_replicas', 'operating_mode', 'deletion_impact']);
 const ownedTaskActions = new Set(['start', 'renew_lease', 'execution_checkpoint', 'context_execution', 'submit']);
 const ownedWorkspaceActions = new Set(['readFile', 'writeFiles', 'submitPatch']);
 const adminOnly = new Map([
@@ -24,6 +24,7 @@ const adminOnly = new Map([
   ['releases', new Set(['registerBaseline', 'startCanary', 'publish', 'rollback'])],
   ['agent_profiles', new Set(['publishEvaluationPlan', 'registerAgent', 'suspend', 'resume', 'reassign', 'offboard'])],
   ['backup_replicas', new Set(['registerBackup', 'prepareTransfer', 'upload', 'reconcile', 'readVerified'])],
+  ['deletion_impact', new Set(['inspect_related_counts'])],
 ]);
 const presetOperations = new Set(['createPreset', 'revisePreset', 'getPreset', 'listPresets', 'exportPreset',
   'stageImport', 'getImport', 'reviewImport', 'adoptImport', 'revokeImport', 'bindLocalRoute']);
@@ -255,7 +256,8 @@ export function createPolicyService(db, { clock = Date.now, verifyCapabilityCeil
       const parent = taskFor(target.task.parent_task_id);
       if (parent?.project_id !== target.projectId || !hasGrant(target.projectId, principalId, 'tasks', 'read', parent.task_id)) return false;
     }
-    const isOwnedTaskWork = domain === 'memory' || (domain === 'tasks' && ownedTaskActions.has(action)) ||
+    const isOwnedTaskWork = domain === 'memory' || (domain === 'deletion_impact' && kind === 'agent') ||
+      (domain === 'tasks' && ownedTaskActions.has(action)) ||
       (domain === 'workspaces' && ownedWorkspaceActions.has(action)) ||
       (domain === 'actions' && (action === 'dispatch' || (action === 'createIntent' && kind === 'agent'))) ||
       (domain === 'usage' && action === 'reserveBudget') || (domain === 'presets' && action === 'modelContext');

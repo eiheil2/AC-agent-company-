@@ -21,6 +21,8 @@ import { createTaskMemoryBridge } from './ac-task-memory.mjs';
 import { createAgentProfileService } from './ac-agent-profiles.mjs';
 import { createBackupReplicaService } from './ac-backup-replicas.mjs';
 import { createOperatingModeService } from './ac-operating-mode.mjs';
+import { createDecommissionService } from './ac-decommission.mjs';
+import { createDeletionImpactService } from './ac-deletion-impact.mjs';
 
 /** Compose the AC services on one database owned by the trusted local host. */
 export function createCompanyControl(db, {
@@ -39,11 +41,13 @@ export function createCompanyControl(db, {
   verifyMeetingReference = () => false,
   verifyRelease = () => false,
   providerDeletion,
+  decommission,
   deviceAuth,
   runtimeInvocation,
   agentProfiles,
   backupReplicas,
   memoryStore,
+  deletionImpact,
   verifyDelegation = () => false,
   verifyResult = () => false,
   authenticateActor = () => true,
@@ -210,6 +214,7 @@ export function createCompanyControl(db, {
   const console = createConsoleService(db, { clock, authorize: request => allow('console', request),
     inspectScheduling: ({ actor, taskId }) => tasks.getTask(actor, { taskId }).scheduling_blockers,
     inspectContextUsage: ({ actor, projectId, taskId }) => contextUsage.summary(actor, { projectId, taskId }),
+    inspectUsage: ({ actor, ...scope }) => usage.getReport(actor, scope),
   });
   function usageBelongsToRoot({ taskId, projectId, rootTaskId, attemptId }) {
     return !!db.prepare(`WITH RECURSIVE lineage(id, parent) AS (
@@ -256,6 +261,15 @@ export function createCompanyControl(db, {
     authorize: request => allow('backup_replicas', request) &&
       (backupReplicas.authorize === undefined || backupReplicas.authorize(request) === true),
   }) : null;
+  const teardown = decommission ? createDecommissionService(db, {
+    ...decommission, clock,
+    authorize: request => authenticateActor(request.actor) === true && decommission.authorize?.(request) === true,
+    verifyPrerequisites(request) {
+      const stopped = db.prepare('SELECT stopped FROM ac_task_control WHERE singleton=1').get()?.stopped === 1;
+      const fenced = !operating.allows('tasks', { action: 'lease' });
+      return (stopped || fenced) && decommission.verifyPrerequisites?.(request) === true;
+    },
+  }) : null;
   const providerDeletes = providerDeletion ? createProviderDeletionService(db, {
     ...providerDeletion,
     clock,
@@ -265,6 +279,33 @@ export function createCompanyControl(db, {
   const memory = memoryStore ? createTaskMemoryBridge(db, { tasks, store: memoryStore,
     authorize: request => allow('memory', request),
   }) : null;
+  const impact = deletionImpact && memoryStore ? createDeletionImpactService(memoryStore, {
+    verifyExternalInventory: deletionImpact.verifyExternalInventory,
+    authorize(request) {
+      const taskId = request.actor?.task_id;
+      if (!taskId) return false;
+      const task = db.prepare('SELECT project_id,memory_mode FROM ac_task WHERE task_id=?').get(taskId);
+      const memoryTask = memoryStore.db.prepare('SELECT project_id,mode FROM task_policies WHERE task_id=?').get(taskId);
+      if (!task || !memoryTask || task.project_id !== memoryTask.project_id || task.memory_mode !== memoryTask.mode) return false;
+      if (request.actor.attemptId && !tasks.verifyLiveAttempt({ taskId, attemptId: request.actor.attemptId,
+        fence: request.actor.fence, agentId: request.actor.principal_id, requireRunning: true })) return false;
+      return allow('deletion_impact', { ...request, projectId: task.project_id, taskId }) &&
+        (request.action !== 'inspect_related_counts' || deletionImpact.authorizeRelated?.(request) === true);
+    },
+  }) : null;
+  const memoryDeletion = impact ? Object.freeze(Object.fromEntries(Object.entries(impact).map(([name, operation]) => [name, (actor, args) => {
+    requireActor(actor);
+    if (db.isTransaction) throw Object.assign(new Error('Deletion requires a committed control policy baseline'), { code: 'STATE' });
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = operation(actor, args);
+      db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      if (db.isTransaction) db.exec('ROLLBACK');
+      throw error;
+    }
+  }]))) : null;
   const devices = deviceAuth ? createDeviceAuth(db, {
     ...deviceAuth,
     clock,
@@ -307,7 +348,8 @@ export function createCompanyControl(db, {
     };
   }
   return Object.freeze({
-    tasks, actions, workspaces, usage, console, evidence, meetings, releases, runtimeProfiles, contextUsage, contextSelection, providerDeletes, devices, runtime, memory, agents, replicas, operating,
+    tasks, actions, workspaces, usage, console, evidence, meetings, releases, runtimeProfiles, contextUsage, contextSelection,
+    providerDeletes, devices, runtime, memory, memoryDeletion, agents, replicas, operating, decommission: teardown,
     skills: checked(skills), collaboration: checked(collaboration, ({ principal_id, task_id }) => ({ principal_id, task_id })),
     presets: Object.freeze(presetOperations),
     bindContextVerifier(actor, { taskId, attemptId, fence }) {
@@ -346,6 +388,7 @@ export function createManagedCompany(db, {
   verifyCapabilityCeiling,
   runtimeInvocation,
   deviceAuth,
+  decommission,
   ...services
 } = {}) {
   assertWritableControlDatabase(db);
@@ -357,6 +400,9 @@ export function createManagedCompany(db, {
     authorizeNormalized: policy.authorizeTrustedIdentity,
     authenticateActor: policy.isAuthenticated,
     runtimeInvocation: runtimeInvocation && { ...runtimeInvocation, getPolicyEpoch: policy.getEpoch },
+    decommission: decommission && { ...decommission,
+      authorize: request => policy.isHumanAdmin(request.actor) && decommission.authorize?.(request) === true,
+    },
     deviceAuth: deviceAuth && { ...deviceAuth,
       authorize: request => (!request.actor || policy.isHumanAdmin(request.actor)) && deviceAuth.authorize?.(request) === true,
     },

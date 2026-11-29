@@ -130,10 +130,11 @@ function cursorCodec() {
  * reads include the project ID for policy evaluation. Ledger status requires `readActions`.
  * inspectScheduling may read the orchestrator's current scheduling_blockers in the snapshot.
  */
-export function createConsoleService(db, { authorize = () => false, inspectScheduling, inspectContextUsage, clock = Date.now } = {}) {
+export function createConsoleService(db, { authorize = () => false, inspectScheduling, inspectContextUsage, inspectUsage, clock = Date.now } = {}) {
   if (typeof authorize !== 'function' || typeof clock !== 'function' ||
-      (inspectScheduling !== undefined && typeof inspectScheduling !== 'function') ||
-      (inspectContextUsage !== undefined && typeof inspectContextUsage !== 'function')) fail('INVALID', 'Invalid console hooks');
+      [inspectScheduling, inspectContextUsage, inspectUsage].some(hook => hook !== undefined && typeof hook !== 'function')) {
+    fail('INVALID', 'Invalid console hooks');
+  }
   const cursor = cursorCodec();
   const get = (sql, ...args) => db.prepare(sql).get(...args);
   const all = (sql, ...args) => db.prepare(sql).all(...args);
@@ -156,6 +157,25 @@ export function createConsoleService(db, { authorize = () => false, inspectSched
       return { status: 'observed', blockers: [...new Set(blockers)] };
     } catch {
       return unknown;
+    }
+  }
+
+  function usageObservation(actor, projectId, taskId) {
+    if (!inspectUsage) return unmeasured().cost;
+    try {
+      const report = inspectUsage({ actor, projectId, rootTaskId: taskId });
+      if (types.isPromise(report)) Promise.prototype.catch.call(report, () => {});
+      if (!report || !['unknown', 'recorded'].includes(report.costStatus) || !Number.isSafeInteger(report.records) || report.records < 1 ||
+          !Number.isSafeInteger(report.unknownCostRecords) || report.unknownCostRecords < 0 || report.unknownCostRecords > report.records) {
+        return unmeasured().cost;
+      }
+      const known = Object.entries(report.knownMicrosByCurrency ?? {});
+      if (known.length > 32 || known.some(([currency, amount]) => !/^[A-Z]{3}$/.test(currency) ||
+          typeof amount !== 'string' || !/^\d{1,30}$/.test(amount))) return unmeasured().cost;
+      return { status: report.costStatus, records: report.records, unknown_records: report.unknownCostRecords,
+        known_micros_by_currency: Object.fromEntries(known) };
+    } catch {
+      return unmeasured().cost;
     }
   }
 
@@ -280,7 +300,7 @@ export function createConsoleService(db, { authorize = () => false, inspectSched
           scheduling: scheduling(actor, projectId, task),
           pending_actions: actionsView,
           execution_checkpoint: checkpoint ? { ...checkpoint, durability: 'persisted_locally', current_verification: 'unknown' } : null,
-          ...unmeasured(),
+          cost: usageObservation(actor, projectId, taskId),
           actual_memory_usage: contextObservation(actor, projectId, taskId),
         };
       });

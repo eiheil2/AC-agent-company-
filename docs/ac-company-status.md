@@ -47,6 +47,8 @@ node company-cli.mjs status --directory /absolute/ac-control --project agent-com
 
 管理员可用 `backup` 写出加密快照，用 `restore-inspect` 在新目录验证快照并查看恢复水位。备份目录需要本机用户持有的私有目录。将 32 字节备份密钥保存在独立文件中，另行保存到批准的位置。恢复库由隔离标记和 SQLite 写入围栏共同保护。
 
+删除影响预览记录当前记忆版本和作用范围。确认时重新核对状态，预览漂移时需要重新计算。销毁和卸载由本机管理员发起，按资产类别明确确认。处理凭证绑定库存、停派证明及增强认证，剩余资产保留待对账状态。实际宿主处理由配置的执行器提供。
+
 ## DSH 任务记忆入口
 
 独立 DSH profile 可通过 [任务记忆配置示例](../deploy/examples/company-memory.patch.yml) 启用 `ac_task_memory`。宿主先准备项目控制库、独立记忆库与执行尝试，将当前 Session 和 Attempt 的身份字段填入 `bindings`。任务内每次调用同时检查 AC 的执行租约、项目授权和记忆策略。该入口的默认绑定为空。

@@ -8,6 +8,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { createConsoleService } from './src/ac-console.mjs';
 import { createLocalConsoleServer } from './src/ac-console-web.mjs';
 import { createContextUsageService } from './src/ac-context-usage.mjs';
+import { createUsageService } from './src/ac-usage.mjs';
 import { once } from 'node:events';
 import { createPolicyService } from './src/ac-policy.mjs';
 import { assertWritableControlDatabase, createControlBackupService } from './src/ac-control-backup.mjs';
@@ -134,8 +135,13 @@ try {
       } else {
         const policy = createPolicyService(db, { migrate: false });
         const usage = createContextUsageService(db, { migrate: false, authorize: request => policy.authorize({ ...request, domain: 'context_usage' }) });
+        let costStore;
         const view = createConsoleService(db, { authorize: request => policy.authorize({ ...request, domain: 'console' }),
           inspectContextUsage: ({ actor: principal, ...scope }) => usage.summary(principal, scope),
+          inspectUsage: ({ actor: principal, ...scope }) => {
+            costStore ??= createUsageService(db, { migrate: false, authorize: request => policy.authorize({ ...request, domain: 'usage' }) });
+            return costStore.getReport(principal, scope);
+          },
         });
         const actor = policy.bindActor(values.as);
         const input = { projectId: values.project };

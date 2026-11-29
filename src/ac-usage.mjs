@@ -206,9 +206,10 @@ function allow(hook, detail, code, message) {
 }
 
 /** Actor, project, task ancestry, attempt and invocation are resolved by the trusted host. */
-export function createUsageService(db, { authorize = () => false, verifyUsage = () => false, verifyReservation = () => false, clock = Date.now } = {}) {
+export function createUsageService(db, { authorize = () => false, verifyUsage = () => false, verifyReservation = () => false,
+  clock = Date.now, migrate = true } = {}) {
   if ([authorize, verifyUsage, verifyReservation, clock].some(hook => typeof hook !== 'function')) fail('INVALID', 'Usage service hooks must be functions');
-  migrateUsage(db);
+  if (migrate) migrateUsage(db);
   const permit = (operation, actor, scope) => allow(authorize, { operation, actor, ...scope }, 'DENIED', 'Usage operation is not authorized');
   const latestBudget = db.prepare('SELECT * FROM ac_usage_budget WHERE project_id=? AND root_task_id=? ORDER BY revision DESC LIMIT 1');
   const usageById = db.prepare('SELECT * FROM ac_usage_record WHERE project_id=? AND usage_id=?');

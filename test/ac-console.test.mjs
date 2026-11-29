@@ -36,7 +36,7 @@ function createFixture(t, { disk = false, ledger = true } = {}) {
   const actions = ledger ? createActionService(db, {
     clock: () => state.now, authorize: () => true, verifyEvidence: () => true, onEvent: event => tasks.appendExternalEvent(event),
   }) : null;
-  const createConsole = authorize => createConsoleService(db, { clock: () => state.now, authorize });
+  const createConsole = (authorize, hooks = {}) => createConsoleService(db, { clock: () => state.now, authorize, ...hooks });
   return { db, databasePath, state, tasks, actions, createConsole };
 }
 
@@ -201,4 +201,27 @@ test('missing ledger is unknown and asynchronous or throwing authorization fails
     assert.equal(db.isTransaction, false);
   }
   await new Promise(resolve => setImmediate(resolve));
+});
+
+test('console reports authorized measured cost without treating unknown amounts as zero', t => {
+  const { tasks, createConsole } = createFixture(t);
+  const task = createTask(tasks, 'measured-task');
+  const scope = { projectId: 'demo', taskId: task.task_id };
+  let permitted = true;
+  const view = createConsole(() => true, {
+    inspectUsage({ actor, projectId, rootTaskId }) {
+      assert.equal(actor, reader);
+      assert.equal(projectId, scope.projectId);
+      assert.equal(rootTaskId, scope.taskId);
+      if (!permitted) throw new Error('Usage grant revoked');
+      return { costStatus: 'unknown', records: 3, unknownCostRecords: 1, knownMicrosByCurrency: { USD: '50123' } };
+    },
+  });
+  assert.deepEqual(view.getTaskDetail(reader, scope).cost, {
+    status: 'unknown', records: 3, unknown_records: 1, known_micros_by_currency: { USD: '50123' },
+  });
+  permitted = false;
+  assert.deepEqual(view.getTaskDetail(reader, scope).cost, {
+    status: 'unknown', total: null, currency: null, reason: 'cost_source_unavailable',
+  });
 });

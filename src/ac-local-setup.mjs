@@ -53,6 +53,7 @@ export function initializeLocalCompany({ directory: target, projectId, adminId, 
       grant(adminId, 'tasks', ['create', 'read', 'events', 'schedule', 'set_schedule', 'scan_due', 'lease', 'attempt_config', 'cancel']);
       grant(adminId, 'console', ['listTasks', 'readTask', 'readActions']);
       grant(adminId, 'context_usage', ['read']);
+      grant(adminId, 'usage', ['getReport']);
       grant(workerId, 'tasks', ['read', 'start']);
       db.exec('COMMIT');
     } catch (error) {
