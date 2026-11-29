@@ -27,6 +27,7 @@ import { createConsolidationBridge } from './ac-consolidation.mjs';
 import { createMemoryProjectionService } from './ac-memory-projection.mjs';
 import { createActionReconciler } from './ac-action-reconciliation.mjs';
 import { createTaskQuarantine } from './ac-task-quarantine.mjs';
+import { createAccountAuth } from './ac-account-auth.mjs';
 
 /** Compose the AC services on one database owned by the trusted local host. */
 export function createCompanyControl(db, {
@@ -483,11 +484,19 @@ export function createManagedCompany(db, {
   verifyCapabilityCeiling,
   runtimeInvocation,
   deviceAuth,
+  accountAuth,
   decommission,
   ...services
 } = {}) {
   assertWritableControlDatabase(db);
   const policy = createPolicyService(db, { clock, verifyCapabilityCeiling });
+  const accounts = accountAuth ? createAccountAuth(db, {
+    ...accountAuth,
+    clock,
+    isAccountActive: ({ accountId }) => policy.isActiveHuman(accountId) &&
+      (accountAuth.isAccountActive === undefined || accountAuth.isAccountActive({ accountId }) === true),
+    authorize: request => policy.isHumanAdmin(request.actor) && accountAuth.authorize?.(request) === true,
+  }) : null;
   const control = createCompanyControl(db, {
     ...services,
     clock,
@@ -502,5 +511,5 @@ export function createManagedCompany(db, {
       authorize: request => (!request.actor || policy.isHumanAdmin(request.actor)) && deviceAuth.authorize?.(request) === true,
     },
   });
-  return Object.freeze({ policy, control });
+  return Object.freeze({ policy, control, accounts });
 }

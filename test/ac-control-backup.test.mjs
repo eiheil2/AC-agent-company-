@@ -7,6 +7,7 @@ import { basename, dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { createActionService } from '../src/ac-actions.mjs';
+import { createAccountAuth } from '../src/ac-account-auth.mjs';
 import { assertWritableControlDatabase, CONTROL_RESTORE_MARKER, createControlBackupService } from '../src/ac-control-backup.mjs';
 
 const operator = Object.freeze({ principal_id: 'operator' });
@@ -114,6 +115,34 @@ test('an old snapshot with no reconciliation blockers cannot dispatch an action 
     assert.throws(() => historicalActions.dispatch({ intentId: intent.intentId, args: {}, attemptId: 'historical',
       fence: 1, invocationId: 'historical-1', adapterRequestId: 'historical-1', actor: operator }), /RESTORE_ISOLATED/);
   } finally { raw.close(); }
+});
+
+test('a restored control backup contains no live account sessions or step-up material', async t => {
+  const f = fixture(t);
+  const api = createAccountAuth(f.db, {
+    authorize: ({ actor }) => actor === operator,
+    isAccountActive: ({ accountId }) => accountId === 'reviewer',
+    clock: () => 100,
+  });
+  const password = 'Test account backup credential';
+  await api.setPassword({ actor: operator, accountId: 'reviewer', password, reason: 'Fixture enrollment' });
+  const { sessionToken } = await api.login({ accountId: 'reviewer', password, source: 'local-test' });
+  api.requestStepUp({ sessionToken, action: 'backup-check', targetHash: 'a'.repeat(64) });
+  assert.equal(f.db.prepare('SELECT count(*) AS count FROM ac_account_auth_challenge').get().count, 1);
+
+  const service = f.makeService();
+  const saved = backup(service);
+  const targetDirectory = join(f.directory, 'account-restore');
+  const result = service.verifyRestore(operator, { backupId: saved.backupId, targetDirectory });
+  assert.equal(result.mode, 'inspection-only');
+  const restored = new DatabaseSync(join(targetDirectory, 'ac.db'), { readOnly: true });
+  try {
+    assert.equal(restored.prepare('SELECT count(*) AS count FROM ac_account_auth_password').get().count, 1);
+    assert.equal(restored.prepare('SELECT count(*) AS count FROM ac_account_auth_session').get().count, 0);
+    assert.equal(restored.prepare('SELECT count(*) AS count FROM ac_account_auth_challenge').get().count, 0);
+    assert.equal(restored.prepare('SELECT count(*) AS count FROM ac_account_auth_proof').get().count, 0);
+  } finally { restored.close(); }
+  assert.equal(api.authenticate({ sessionToken }).accountId, 'reviewer');
 });
 
 test('manifest and ciphertext tampering or a wrong key fail before writing a target', t => {

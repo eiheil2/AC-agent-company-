@@ -249,6 +249,12 @@ function fenceDatabase(db, tables, backupId, createdAt) {
   db.exec('PRAGMA foreign_keys=ON; BEGIN IMMEDIATE');
   try {
     if (hasTable(db, 'ac_task_control')) db.exec('UPDATE ac_task_control SET stopped=1');
+    if (hasTable(db, 'ac_device_auth_config')) db.exec('UPDATE ac_device_auth_config SET enabled=0');
+    // Recovered databases retain enrolled identities but never retain usable sessions or proofs.
+    for (const table of ['ac_account_auth_proof', 'ac_account_auth_challenge', 'ac_account_auth_session',
+      'ac_device_request_replay', 'ac_device_challenge', 'ac_device_session']) {
+      if (hasTable(db, table)) db.exec(`DELETE FROM ${table}`);
+    }
     db.exec(`CREATE TABLE ${RESTORE_TABLE} (
       singleton INTEGER PRIMARY KEY CHECK(singleton=1), backup_id TEXT NOT NULL, created_at INTEGER NOT NULL,
       mode TEXT NOT NULL CHECK(mode='inspection-only')

@@ -295,6 +295,7 @@ export function createPolicyService(db, { clock = Date.now, verifyCapabilityCeil
     bindActor, authorize, authorizeTrustedIdentity, getEpoch,
     isAuthenticated: actor => actorPrincipal(actor) !== undefined,
     isHumanAdmin: actor => actorPrincipal(actor)?.account_role === 'admin',
+    isActiveHuman: principalId => validId(principalId) && principalFor(principalId)?.kind === 'human',
     bootstrapAdmin({ principalId, reason }) {
       requireId(principalId, 'principal ID');
       requireReason(reason);
@@ -379,6 +380,20 @@ export function createPolicyService(db, { clock = Date.now, verifyCapabilityCeil
         run('UPDATE ac_policy_principal SET active=0 WHERE principal_id=?', principalId);
         run('UPDATE ac_policy_membership SET active=0 WHERE principal_id=?', principalId);
         run('DELETE FROM ac_policy_grant WHERE principal_id=?', principalId);
+        const tableExists = name => get("SELECT 1 FROM main.sqlite_schema WHERE name=? AND type='table'", name);
+        if (principal.kind === 'human' && tableExists('ac_account_auth_session')) {
+          const sessions = 'SELECT session_id FROM ac_account_auth_session WHERE account_id=?';
+          run(`DELETE FROM ac_account_auth_proof WHERE session_id IN (${sessions})`, principalId);
+          run(`DELETE FROM ac_account_auth_challenge WHERE session_id IN (${sessions})`, principalId);
+          run('DELETE FROM ac_account_auth_session WHERE account_id=?', principalId);
+        }
+        if (principal.kind === 'human' && tableExists('ac_device_identity')) {
+          const devices = 'SELECT device_id FROM ac_device_identity WHERE account_id=?';
+          run(`DELETE FROM ac_device_request_replay WHERE session_id IN (SELECT session_id FROM ac_device_session WHERE device_id IN (${devices}))`, principalId);
+          run(`DELETE FROM ac_device_challenge WHERE device_id IN (${devices})`, principalId);
+          run(`DELETE FROM ac_device_session WHERE device_id IN (${devices})`, principalId);
+          run("UPDATE ac_device_identity SET status='revoked', changed_at=? WHERE account_id=? AND status<>'revoked'", clock(), principalId);
+        }
         return audit(admin, 'principal_deactivated', reason, { principalId });
       });
     },
