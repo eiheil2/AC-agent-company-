@@ -14,6 +14,8 @@ import { createContextUsageService } from './ac-context-usage.mjs';
 import { createProviderDeletionService } from './ac-provider-deletion.mjs';
 import { createMeetingService } from './ac-meetings.mjs';
 import { createContextSelectionService } from './ac-context-selection.mjs';
+import { createRuntimeInvocationService } from './ac-runtime-invocation.mjs';
+import { createDeviceAuth } from './ac-device-auth.mjs';
 
 /** Compose the AC services on one database owned by the trusted local host. */
 export function createCompanyControl(db, {
@@ -29,6 +31,8 @@ export function createCompanyControl(db, {
   verifyContextCheckpoint = () => false,
   verifyMeetingReference = () => false,
   providerDeletion,
+  deviceAuth,
+  runtimeInvocation,
   verifyDelegation = () => false,
   verifyResult = () => false,
   authenticateActor = () => true,
@@ -192,6 +196,26 @@ export function createCompanyControl(db, {
     clock,
     authorize: request => authenticateActor(request.actor) === true && providerDeletion.authorize?.(request) === true,
   }) : null;
+  const devices = deviceAuth ? createDeviceAuth(db, {
+    ...deviceAuth,
+    clock,
+    authorize: request => (!request.actor || authenticateActor(request.actor) === true) && deviceAuth.authorize?.(request) === true,
+  }) : null;
+  const runtime = runtimeInvocation ? createRuntimeInvocationService({ tasks, actions }, {
+    ...runtimeInvocation,
+    async resolveAdapter(binding) {
+      const configured = await runtimeInvocation.resolveAdapter(binding);
+      const attempt = tasks.liveAttempt(binding);
+      if (!attempt || !configured?.route) return null;
+      if (attempt.preset_id !== null) {
+        const snapshot = presets.getAgentInstance({ attemptId: attempt.attempt_id });
+        if (snapshot.route.runtimeId !== configured.route.runtimeId || snapshot.route.provider !== configured.route.provider ||
+            snapshot.route.model !== configured.route.model || snapshot.route.channel !== configured.route.channel) return null;
+        presets.getModelContext({ attemptId: attempt.attempt_id, taskId: attempt.task_id, agentId: attempt.agent_id });
+      }
+      return configured;
+    },
+  }) : null;
   function presetAdmin(actor, action, args) {
     if (!actor?.principal_id || !allow('presets', { action, actor, args })) {
       const error = new Error('Preset operation is not authorized');
@@ -213,7 +237,7 @@ export function createCompanyControl(db, {
     };
   }
   return Object.freeze({
-    tasks, actions, workspaces, usage, console, evidence, meetings, runtimeProfiles, contextUsage, contextSelection, providerDeletes,
+    tasks, actions, workspaces, usage, console, evidence, meetings, runtimeProfiles, contextUsage, contextSelection, providerDeletes, devices, runtime,
     skills: checked(skills), collaboration: checked(collaboration), presets: Object.freeze(presetOperations),
     bindContextVerifier(actor, { taskId, attemptId, fence }) {
       const identity = actor?.principal_id;
@@ -249,6 +273,8 @@ export function createCompanyControl(db, {
 export function createManagedCompany(db, {
   clock = Date.now,
   verifyCapabilityCeiling,
+  runtimeInvocation,
+  deviceAuth,
   ...services
 } = {}) {
   assertWritableControlDatabase(db);
@@ -259,6 +285,10 @@ export function createManagedCompany(db, {
     authorize: policy.authorize,
     authorizeNormalized: policy.authorizeTrustedIdentity,
     authenticateActor: policy.isAuthenticated,
+    runtimeInvocation: runtimeInvocation && { ...runtimeInvocation, getPolicyEpoch: policy.getEpoch },
+    deviceAuth: deviceAuth && { ...deviceAuth,
+      authorize: request => (!request.actor || policy.isHumanAdmin(request.actor)) && deviceAuth.authorize?.(request) === true,
+    },
   });
   return Object.freeze({ policy, control });
 }

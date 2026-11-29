@@ -31,7 +31,7 @@ node docs/ac-workspace-pilot.mjs
 
 本地控制台可用 `node company-cli.mjs web` 启动，参数 `--directory`、`--project` 和 `--as` 与状态查询相同。由本机安全环境提供高熵 `AC_COMPANY_CONSOLE_PASSWORD`，登录用户名为 `ac`。监听地址显示在终端，访问范围为同一台机器的 `127.0.0.1`。
 
-模型现场抽检使用相同的短审查目的。OpenCode 的 `opencode/deepseek-v4.1-flash-free`、`agentrouter/gpt-6.2-astra`、`agentrouter/gpt-6.2-sol`、`xingchi/gpt-6.1-sol` 各有一次成功响应，CLI 事件中该次费用为 0。账户剩余额度仍未知。AGY 也成功完成一次只读审查。
+模型现场抽检使用相同的短审查目的。OpenCode 的 `opencode/deepseek-v4.1-flash-free`、`agentrouter/gpt-6.2-astra`、`agentrouter/gpt-6.2-sol`、`xingchi/gpt-6.1-sol` 各有成功响应。AGY 也成功完成一次只读审查。`agentrouter/gpt-6.2-sol` 后续透过 AC 动作账本完成一次独立文本试用，保存派发与回执，报告费用为 0。官方免费路由随后的隔离调用触及供应商额度，上游提供了重试时间。[模型试用](ac-runtime-pilot.mjs)
 
 ## 交付状态
 

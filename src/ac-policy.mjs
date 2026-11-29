@@ -284,6 +284,7 @@ export function createPolicyService(db, { clock = Date.now, verifyCapabilityCeil
   return Object.freeze({
     bindActor, authorize, authorizeTrustedIdentity, getEpoch,
     isAuthenticated: actor => actorPrincipal(actor) !== undefined,
+    isHumanAdmin: actor => actorPrincipal(actor)?.account_role === 'admin',
     bootstrapAdmin({ principalId, reason }) {
       requireId(principalId, 'principal ID');
       requireReason(reason);
