@@ -19,6 +19,7 @@ import { createDeviceAuth } from './ac-device-auth.mjs';
 import { createReleaseService } from './ac-releases.mjs';
 import { createTaskMemoryBridge } from './ac-task-memory.mjs';
 import { createAgentProfileService } from './ac-agent-profiles.mjs';
+import { createBackupReplicaService } from './ac-backup-replicas.mjs';
 
 /** Compose the AC services on one database owned by the trusted local host. */
 export function createCompanyControl(db, {
@@ -40,6 +41,7 @@ export function createCompanyControl(db, {
   deviceAuth,
   runtimeInvocation,
   agentProfiles,
+  backupReplicas,
   memoryStore,
   verifyDelegation = () => false,
   verifyResult = () => false,
@@ -221,6 +223,11 @@ export function createCompanyControl(db, {
     },
     verifyCheckpoint: verifyContextCheckpoint,
   });
+  const replicas = backupReplicas ? createBackupReplicaService(db, {
+    ...backupReplicas, clock,
+    authorize: request => allow('backup_replicas', request) &&
+      (backupReplicas.authorize === undefined || backupReplicas.authorize(request) === true),
+  }) : null;
   const providerDeletes = providerDeletion ? createProviderDeletionService(db, {
     ...providerDeletion,
     clock,
@@ -270,7 +277,7 @@ export function createCompanyControl(db, {
     };
   }
   return Object.freeze({
-    tasks, actions, workspaces, usage, console, evidence, meetings, releases, runtimeProfiles, contextUsage, contextSelection, providerDeletes, devices, runtime, memory, agents,
+    tasks, actions, workspaces, usage, console, evidence, meetings, releases, runtimeProfiles, contextUsage, contextSelection, providerDeletes, devices, runtime, memory, agents, replicas,
     skills: checked(skills), collaboration: checked(collaboration, ({ principal_id, task_id }) => ({ principal_id, task_id })),
     presets: Object.freeze(presetOperations),
     bindContextVerifier(actor, { taskId, attemptId, fence }) {

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -7,7 +8,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { createManagedCompany } from '../src/ac-company.mjs';
 import { sha256EvidenceValue } from '../src/ac-evidence.mjs';
-import { createTaskScheduler } from '../src/ac-scheduler.mjs';
+import { createCompanyHost } from '../src/ac-host.mjs';
 import { OperationalStore } from '../src/operations.mjs';
 
 // This project-specific pilot runs a fixed local test suite and stores evidence in a new directory.
@@ -64,40 +65,44 @@ try {
   control.tasks.createTask(controller, { taskId, projectId, assigneeAgentId: workerId,
     objective: 'Run the memory plugin regression suite for AC', acceptanceRef: 'tap-all-pass-v1', configVersion: 1,
     capabilityCeilingRef: 'fixed-local-test-command', memoryMode: 'isolated' });
-  const { leased } = createTaskScheduler(control.tasks, { resolveRoute: () => ({ presetId, roleId,
-    runtimeId: 'local-node', adapterVersion: '1', leaseMs: 180_000 }) }).tick(controller, { projectId });
-  assert.equal(leased.length, 1);
-  const { attempt } = leased[0];
-  const binding = { taskId, attemptId: attempt.attempt_id, fence: attempt.fence };
-  const worker = policy.bindActor(workerId, binding);
-  control.tasks.start(worker, { ...latest(), ...binding });
-  const context = control.modelContext(worker, binding);
-  assert.deepEqual(Object.keys(context), ['prompts', 'defaultSkills', 'taintLabels']);
-  const tests = spawnSync(process.execPath, ['--test', '--test-reporter=tap', 'test/plugin.test.mjs', 'test/ac-child-memory.test.mjs'], {
-    encoding: 'utf8', timeout: 120_000, maxBuffer: 2 * 1024 * 1024,
+  let report;
+  const host = createCompanyHost({
+    tasks: control.tasks,
+    resolveRoute: () => ({ presetId, roleId, runtimeId: 'local-node', adapterVersion: '1', leaseMs: 180_000 }),
+    bindWorker: ({ agentId, ...binding }) => policy.bindActor(agentId, binding),
+    maxExecutionMs: 125_000,
+    async executeTask({ worker, binding, signal }) {
+      const context = control.modelContext(worker, binding);
+      assert.deepEqual(Object.keys(context), ['prompts', 'defaultSkills', 'taintLabels']);
+      const { stdout } = await promisify(execFile)(process.execPath,
+        ['--test', '--test-reporter=tap', 'test/plugin.test.mjs', 'test/ac-child-memory.test.mjs'],
+        { encoding: 'utf8', timeout: 120_000, maxBuffer: 2 * 1024 * 1024, signal });
+      writeFileSync(evidencePath, stdout, { mode: 0o600, flag: 'wx' });
+      const count = Number(stdout.match(/^# tests (\d+)$/m)?.[1]);
+      const passed = Number(stdout.match(/^# pass (\d+)$/m)?.[1]);
+      assert.ok(Number.isInteger(count) && count > 0 && passed === count && /^# fail 0$/m.test(stdout));
+      const reportBytes = readFileSync(evidencePath);
+      const artifactRefs = [`sha256:${sha256(reportBytes)}`];
+      const resultMemory = control.memory.call(worker, { ...binding, family: 'memory', action: 'remember', payload: {
+        title: 'AC 记忆插件回归结果', content: `${passed}/${count} tests passed. Report ${artifactRefs[0]}.`,
+        idempotency_key: 'memory-regression-report-v1', reason: 'Keep a task-scoped observation for independent review',
+      } }).result;
+      assert.equal(resultMemory.state, 'candidate');
+      const candidate = control.memory.call(worker, { ...binding, family: 'memory', action: 'get', payload: {
+        memory_id: resultMemory.memory_id, revision: resultMemory.revision, include_candidate: true,
+      } }).result;
+      assert.equal(candidate.memory_id, resultMemory.memory_id);
+      const files = [{ name: 'memory-plugin.tap', content: reportBytes }];
+      control.evidence.record(controller, { files, binding: { kind: 'artifact_manifest', projectId, taskId, attemptId: binding.attemptId,
+        fence: binding.fence, taskRevision: readTask().revision, manifestHash: sha256EvidenceValue(artifactRefs) } });
+      report = { files, worker, count, passed, memoryCandidateState: resultMemory.state };
+      return { artifactRefs };
+    },
   });
-  const stdout = tests.stdout ?? '';
-  writeFileSync(evidencePath, stdout, { mode: 0o600, flag: 'wx' });
-  const count = Number(stdout.match(/^# tests (\d+)$/m)?.[1]);
-  const passed = Number(stdout.match(/^# pass (\d+)$/m)?.[1]);
-  const testsPassed = tests.status === 0 && Number.isInteger(count) && count > 0 && passed === count && /^# fail 0$/m.test(stdout);
-  if (!testsPassed) throw new Error(`Memory plugin regression report did not pass. Evidence directory: ${directory}`, { cause: tests.error });
-  const reportBytes = readFileSync(evidencePath);
-  const artifactRefs = [`sha256:${sha256(reportBytes)}`];
-  const resultMemory = control.memory.call(worker, { ...binding, family: 'memory', action: 'remember', payload: {
-    title: 'AC 记忆插件回归结果', content: `${passed}/${count} tests passed. Report ${artifactRefs[0]}.`,
-    idempotency_key: 'memory-regression-report-v1', reason: 'Keep a task-scoped observation for independent review',
-  } }).result;
-  assert.equal(resultMemory.state, 'candidate');
-  const candidate = control.memory.call(worker, { ...binding, family: 'memory', action: 'get', payload: {
-    memory_id: resultMemory.memory_id, revision: resultMemory.revision, include_candidate: true,
-  } }).result;
-  assert.equal(candidate.memory_id, resultMemory.memory_id);
-  const files = [{ name: 'memory-plugin.tap', content: reportBytes }];
-  const attemptId = binding.attemptId;
-  control.evidence.record(controller, { files, binding: { kind: 'artifact_manifest', projectId, taskId, attemptId,
-    fence: binding.fence, taskRevision: readTask().revision, manifestHash: sha256EvidenceValue(artifactRefs) } });
-  control.tasks.submitForReview(worker, { ...latest(), ...binding, artifactRefs });
+  const supervised = await host.runOnce(controller, { projectId });
+  assert.equal(supervised.status, 'waiting_review');
+  const { files, worker, count, passed, memoryCandidateState } = report;
+  const attemptId = supervised.attemptId;
   const { evidenceRef } = control.evidence.record(reviewer, { files, binding: { kind: 'gate', projectId, taskId, attemptId,
     taskRevision: readTask().revision, gate: 'acceptance', decision: 'approved' } });
   assert.throws(() => control.tasks.decideGate(worker, { ...latest(), gate: 'acceptance', decision: 'approved', evidenceRef }), { code: 'DENIED' });
@@ -106,7 +111,7 @@ try {
   const taskEvents = control.tasks.listEvents(controller, { taskId }).map(event => event.type);
   db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
   console.log(JSON.stringify({ directory, evidencePath, evidenceRef, taskId, state: result.state, count, passed,
-    memoryCandidateState: resultMemory.state, taskEvents }));
+    memoryCandidateState, taskEvents }));
 } finally {
   memoryStore.close();
   db.close();

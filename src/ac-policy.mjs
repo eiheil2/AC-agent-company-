@@ -12,7 +12,7 @@ const fail = (code, message) => { throw new PolicyError(code, message); };
 const identifier = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
 const validId = value => typeof value === 'string' && identifier.test(value);
 const positive = value => Number.isSafeInteger(value) && value > 0;
-const domains = new Set(['tasks', 'actions', 'workspaces', 'skills', 'presets', 'collaboration', 'console', 'evidence', 'usage', 'runtime_profiles', 'context_usage', 'context_selection', 'meetings', 'releases', 'memory', 'agent_profiles']);
+const domains = new Set(['tasks', 'actions', 'workspaces', 'skills', 'presets', 'collaboration', 'console', 'evidence', 'usage', 'runtime_profiles', 'context_usage', 'context_selection', 'meetings', 'releases', 'memory', 'agent_profiles', 'backup_replicas']);
 const ownedTaskActions = new Set(['start', 'renew_lease', 'execution_checkpoint', 'context_execution', 'submit']);
 const ownedWorkspaceActions = new Set(['readFile', 'writeFiles', 'submitPatch']);
 const adminOnly = new Map([
@@ -23,6 +23,7 @@ const adminOnly = new Map([
   ['runtime_profiles', new Set(['publish_version', 'rollback_version', 'record_drift'])],
   ['releases', new Set(['registerBaseline', 'startCanary', 'publish', 'rollback'])],
   ['agent_profiles', new Set(['publishEvaluationPlan', 'registerAgent', 'suspend', 'resume', 'reassign', 'offboard'])],
+  ['backup_replicas', new Set(['registerBackup', 'prepareTransfer', 'upload', 'reconcile', 'readVerified'])],
 ]);
 const presetOperations = new Set(['createPreset', 'revisePreset', 'getPreset', 'listPresets', 'exportPreset',
   'stageImport', 'getImport', 'reviewImport', 'adoptImport', 'revokeImport', 'bindLocalRoute']);

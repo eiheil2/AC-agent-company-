@@ -464,6 +464,22 @@ export function createTaskService(db, options = {}) {
         return taskView(mutate(task, { state: 'paused', fence: task.fence + 1 }, 'task_paused', id, { attemptId: attempt.attempt_id }));
       });
     },
+    markAttemptUnknown(actor, args) {
+      return tx(() => {
+        const task = requireTask(args.taskId);
+        const id = who('attempt_unknown', actor, task);
+        version(task, args.expectedRevision);
+        const attempt = getAttempt(args.attemptId);
+        if (!attempt || task.current_attempt_id !== attempt.attempt_id || attempt.task_id !== task.task_id ||
+            task.fence !== args.fence || attempt.fence !== args.fence || attempt.ended_at !== null ||
+            !['leased', 'running', 'pausing'].includes(task.state)) fail('STALE_ATTEMPT', 'Attempt is no longer current');
+        const reason = text(args.reason, 'observation reason', 512);
+        expire(attempt, 'state_unverified');
+        return taskView(mutate(task, { state: 'unknown', fence: task.fence + 1 }, 'attempt_state_unknown', id, {
+          attemptId: attempt.attempt_id, reason,
+        }));
+      });
+    },
     cancel(actor, { taskId, expectedRevision, reason }) {
       return tx(() => {
         const task = requireTask(taskId);
