@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "OpenCode CLI link",
+    "description": "Adds a DSH control panel for OpenCode CLI settings, model discovery, and explicit connection testing, alongside the OpenCode model provider."
+  }
+}

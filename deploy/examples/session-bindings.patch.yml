@@ -1,0 +1,15 @@
+# Apply as a Host configuration override after provisioning each principal and task.
+- id: ac-memory
+  config:
+    directory: /absolute/private/ac-memory
+    bindings:
+      - sessionId: replace-with-author-session-id
+        principalId: alice
+        taskId: demo-alice
+        writeVisibility: project
+        writeAcl: []
+      - sessionId: replace-with-reviewer-session-id
+        principalId: bob
+        taskId: demo-bob
+        writeVisibility: project
+        writeAcl: []

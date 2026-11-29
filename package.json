@@ -1,0 +1,32 @@
+{
+  "name": "@local/ac-memory",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Versioned local multi-agent memory with provenance, policy checks, audited deletion and recovery for DeepSeek Harness.",
+  "engines": { "node": ">=26.0.0", "dsh": ">=0.2.2-rc.5 <0.3.0" },
+  "exports": {
+    ".": "./plugin/index.mjs",
+    "./core": "./src/core.mjs",
+    "./operations": "./src/operations.mjs",
+    "./portability": "./src/portability.mjs",
+    "./governance": "./src/governance.mjs",
+    "./fts-normalize": "./src/fts-normalize.mjs",
+    "./locale/*.json": "./plugin/locale/*.json",
+    "./icon": "./plugin/icon.svg"
+  },
+  "files": ["src", "plugin", "cli.mjs", "README.md", "docs"],
+  "bin": { "ac-memory": "./cli.mjs" },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "check": "node --check src/core.mjs && node --check src/context-dispatch.mjs && node --check src/operations.mjs && node --check src/portability.mjs && node --check src/governance.mjs && node --check src/migrations-v43.mjs && node --check src/fts-normalize.mjs && node --check src/write-coordinator.mjs && node --check plugin/index.mjs && node --check cli.mjs",
+    "bench": "node --test test/bench.test.mjs"
+  },
+  "dsh": { "bundle": { "patch": "./plugin/cordis.patch.yml" } },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "~4.1.0",
+    "@deepseek-ai/dsh-tools": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-error": "0.2.2-rc.5",
+    "@deepseek-ai/schemastery": "~3.19.0"
+  }
+}

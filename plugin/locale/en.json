@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "AC memory",
+    "description": "Local AC memory tools with exact Host-configured Agent/Session bindings, task policies, candidate review and encrypted artifacts. Starts with no authorized Sessions. Configure identities and policies through the trusted local control plane; then bind a Session. Does not auto-import history, inject memory, upload data, clear context, restore approvals or claim AC execution checkpoints."
+  }
+}

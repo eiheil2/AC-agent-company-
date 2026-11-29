@@ -1,0 +1,31 @@
+{
+  "name": "dsh-opencode-link",
+  "version": "0.1.0",
+  "private": true,
+  "description": "OpenCode CLI provider for DeepSeek Harness, with a control panel for settings, model discovery and explicit connection tests.",
+  "type": "module",
+  "license": "MIT",
+  "main": "./index.mjs",
+  "exports": {
+    ".": "./index.mjs",
+    "./adapter": "./adapter.mjs",
+    "./client": "./client.js",
+    "./host-api": "./host-api.mjs",
+    "./mcp-bridge": "./mcp-bridge.mjs",
+    "./usage-meter": "./usage-meter.mjs",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": ["index.mjs", "adapter.mjs", "host-api.mjs", "mcp-bridge.mjs", "standalone-mcp.mjs", "dsh-memory-stdio.mjs", "usage-meter.mjs", "client.js", "cordis.patch.yml", "locale", "icon.svg", "README.md"],
+  "scripts": { "test": "node --test test/*.test.mjs", "check": "node --check index.mjs && node --check adapter.mjs && node --check host-api.mjs && node --check mcp-bridge.mjs && node --check standalone-mcp.mjs && node --check dsh-memory-stdio.mjs && node --check usage-meter.mjs && node --check client.js" },
+  "engines": { "node": ">=26.0.0", "dsh": ">=0.2.2-rc.5 <0.3.0" },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "~4.1.0",
+    "@deepseek-ai/dsh-llm": "0.2.2-rc.5",
+    "@deepseek-ai/schemastery": "~3.19.0"
+  },
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": { "platform": "web", "inject": ["@deepseek-ai/dsh-client-locale", "@deepseek-ai/dsh-client-ui-settings", "@deepseek-ai/dsh-client-ui-plugin-manager"] }
+  }
+}

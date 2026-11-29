@@ -1,0 +1,6 @@
+- insert:
+    - id: ac-memory-governance
+      name: '@local/ac-memory-governance'
+      config:
+        directory: !!js "process.env.DSH_AC_MEMORY_DIR ?? (process.cwd() + '/.ac-memory')"
+        bindings: []

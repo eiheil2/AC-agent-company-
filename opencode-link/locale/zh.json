@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "OpenCode CLI 连接器",
+    "description": "提供 OpenCode CLI 设置、模型发现和显式连接测试控制面板，并将 OpenCode 模型接入 DSH。"
+  }
+}

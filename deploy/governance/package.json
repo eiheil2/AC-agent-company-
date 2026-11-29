@@ -1,0 +1,16 @@
+{
+  "name": "@local/ac-memory-governance",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Explicitly bound AC selected-field sharing and release-aware memory tools.",
+  "engines": { "node": ">=26.0.0", "dsh": ">=0.2.2-rc.5 <0.3.0" },
+  "exports": { ".": "./index.mjs", "./locale/*.json": "./locale/*.json", "./icon": "./icon.svg" },
+  "files": ["index.mjs", "tool.mjs", "cordis.patch.yml", "locale", "icon.svg", "README.md"],
+  "dsh": { "bundle": { "patch": "./cordis.patch.yml" } },
+  "peerDependencies": {
+    "@deepseek-ai/schemastery": "~3.19.0",
+    "@deepseek-ai/dsh-tools": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-error": "0.2.2-rc.5"
+  }
+}
