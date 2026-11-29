@@ -5,7 +5,7 @@ import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createCompanyControl } from '../src/ac-company.mjs';
-import { sha256EvidenceValue } from '../src/ac-evidence.mjs';
+import { sha256ActionObservation, sha256EvidenceValue } from '../src/ac-evidence.mjs';
 import { OperationalStore } from '../src/operations.mjs';
 
 const operator = { principal_id: 'operator' };
@@ -149,4 +149,68 @@ test('a revoked acceptance attestation blocks a previously ready successor', t =
   assert.throws(() => control.tasks.lease(operator, { taskId: 'successor', expectedRevision: prior.revision,
     runtimeId: 'local', adapterVersion: '1' }), { code: 'GATE' });
   assert.deepEqual(control.tasks.getTask(operator, { taskId: 'successor' }).scheduling_blockers, ['dependency']);
+});
+
+test('handoff carries pending approvals and reattests settled actions before the next attempt starts', t => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  const time = { value: 100 };
+  const nextWorker = { principal_id: 'worker-b', agentId: 'worker-b' };
+  const control = createCompanyControl(db, { clock: () => time.value,
+    authorize: ({ actor, action }) => action === 'assignee_eligible' || [operator, worker, nextWorker].includes(actor) });
+  const { tasks, actions, evidence } = control;
+  tasks.refreshReadiness(operator, revision(tasks.createTask(operator, taskInput)));
+  const binding = start(control, lease(control));
+  const args = { fixture: true };
+  const draft = (logicalAction, requiredApproval) => actions.createIntent({ actor: worker, projectId,
+    taskId, logicalAction, targetScope: 'fixture', args, risk: 'normal', requiredApproval, policyEpoch: 1 });
+  const approval = actions.requestApproval({ actor: worker, intentId: draft('await approval', true).intentId, expiresAt: 500 });
+  const intent = draft('reconcile request', false);
+  const dispatch = actions.dispatch({ actor: worker, ...binding, intentId: intent.intentId, args,
+    invocationId: 'invoke-1', adapterRequestId: 'request-1' });
+  const checkpointInput = { ...binding, ...revision(current(control)), eventWatermark: current(control).event_watermark,
+    recoveryRef: 'fixture:runtime-state' };
+  const prepared = tasks.prepareExecutionCheckpoint(worker, checkpointInput);
+  assert.equal(prepared.snapshot.execution.ledger.pendingCalls[0].dispatchId, dispatch.dispatchId);
+  assert.equal(prepared.snapshot.execution.ledger.pendingApprovals[0].approvalId, approval.approvalId);
+  const files = [{ name: 'test-evidence.txt', content: 'Trusted recovery fixture' }];
+  evidence.record(operator, { files, binding: { kind: 'execution_checkpoint', projectId, taskId, attemptId: binding.attemptId,
+    eventWatermark: checkpointInput.eventWatermark, checkpointHash: sha256EvidenceValue(prepared.snapshot) } });
+  const saved = tasks.saveExecutionCheckpoint(worker, { ...checkpointInput, checkpointHash: prepared.checkpointHash });
+  time.value = 150;
+  assert.throws(() => lease(control, { nextAgentId: 'worker-b' }), { code: 'RECONCILIATION_REQUIRED' });
+  const observation = { state: 'succeeded', observedResult: { saved: true } };
+  const resultProof = { kind: 'action', projectId, taskId, attemptId: binding.attemptId, fence: binding.fence,
+    intentId: intent.intentId, dispatchId: dispatch.dispatchId, observationHash: sha256ActionObservation(observation) };
+  const receipt = evidence.record(operator, { files, binding: resultProof });
+  actions.recordResult({ actor: operator, dispatchId: dispatch.dispatchId, outcome: observation.state,
+    observedResult: observation.observedResult, evidenceRef: receipt.evidenceRef });
+  const handedOff = lease(control, { nextAgentId: 'worker-b' });
+  const nextBinding = { taskId, attemptId: handedOff.attempt.attempt_id, fence: handedOff.attempt.fence };
+  const handoff = tasks.readHandoffCheckpoint(nextWorker, nextBinding);
+  assert.equal(handoff.checkpointId, saved.checkpointId);
+  assert.deepEqual(handoff.currentLedger.pendingCalls, []);
+  assert.equal(handoff.currentLedger.pendingApprovals[0].approvalId, approval.approvalId);
+  assert.equal(actions.getApproval(approval.approvalId).state, 'pending');
+  assert.equal(handoff.sendEligible, false);
+  evidence.revoke(operator, { evidenceRef: receipt.evidenceRef, binding: resultProof, reason: 'Withdraw receipt' });
+  assert.throws(() => tasks.start(nextWorker, { ...nextBinding, expectedRevision: handedOff.task.revision }), { code: 'EVIDENCE' });
+  assert.equal(current(control).state, 'leased');
+});
+
+test('an expired unstarted handoff keeps the original execution checkpoint for the next worker', t => {
+  const { control, time } = fixture(t);
+  const binding = start(control, lease(control));
+  const before = current(control);
+  const checkpoint = control.tasks.saveExecutionCheckpoint(worker, { ...binding, ...revision(before),
+    eventWatermark: before.event_watermark, recoveryRef: 'fixture:serial-handoff' });
+  time.value += 50;
+  const second = lease(control, { nextAgentId: 'worker-b' });
+  assert.equal(second.attempt.recovered_checkpoint_id, checkpoint.checkpointId);
+  time.value += 50;
+  const third = lease(control, { nextAgentId: 'worker-c' });
+  assert.equal(third.attempt.recovered_checkpoint_id, checkpoint.checkpointId);
+  const thirdBinding = { taskId, attemptId: third.attempt.attempt_id, fence: third.attempt.fence };
+  assert.equal(control.tasks.readHandoffCheckpoint(operator, thirdBinding).snapshot.attemptId, binding.attemptId);
+  assert.equal(control.tasks.start(operator, { ...thirdBinding, expectedRevision: third.task.revision }).state, 'running');
 });

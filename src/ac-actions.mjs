@@ -529,10 +529,12 @@ export function createActionService(db, { authorize, verifyEvidence, clock = Dat
     });
   }
 
-  function recoveryBlockers(taskId) {
+  function recoveryBlockers(taskId, limit) {
     text(taskId, 'taskId');
+    if (limit !== undefined) wholeNumber(limit, 'limit', 1);
     const rows = all(`SELECT i.intent_id AS intentId, i.project_id AS projectId, i.task_id AS taskId,
-        i.idempotency_key AS idempotencyKey, d.dispatch_id AS dispatchId, d.attempt_id AS attemptId, d.fence,
+        i.idempotency_key AS idempotencyKey, i.normalized_args_hash AS normalizedArgsHash,
+        d.dispatch_id AS dispatchId, d.attempt_id AS attemptId, d.fence,
         d.invocation_id AS invocationId, d.adapter_request_id AS adapterRequestId, d.provider_request_id AS providerRequestId,
         o.provider_operation_id AS providerOperationId, o.evidence_ref AS evidenceRef, COALESCE(o.state, 'unknown') AS state
       FROM main.ac_action_intents AS i
@@ -541,13 +543,33 @@ export function createActionService(db, { authorize, verifyEvidence, clock = Dat
       LEFT JOIN main.ac_action_observations AS o ON o.observation_seq = (
         SELECT MAX(recent.observation_seq) FROM main.ac_action_observations AS recent WHERE recent.dispatch_id = d.dispatch_id)
       WHERE i.task_id = ? AND COALESCE(o.state, 'unknown') IN ('unknown', 'pending', 'partial', 'postexecution_failed')
-      ORDER BY d.dispatch_seq`, taskId);
+      ORDER BY d.dispatch_seq LIMIT ?`, taskId, limit ?? -1);
     return Object.freeze(rows.map(row => Object.freeze({ ...row })));
+  }
+
+  function checkpointReferences(taskId) {
+    text(taskId, 'taskId');
+    if (!db.isTransaction) fail('INVALID_ACTION_CONFIG', 'Checkpoint references require a consistent database transaction');
+    const cap = 256;
+    const pendingCalls = recoveryBlockers(taskId, cap + 1);
+    const pendingApprovals = all(`SELECT a.approval_id AS approvalId, a.intent_id AS intentId,
+      a.normalized_args_hash AS normalizedArgsHash, a.policy_epoch AS policyEpoch,
+      a.requested_at AS requestedAt, a.expires_at AS expiresAt, a.approved_at AS approvedAt
+      FROM main.ac_action_approvals AS a JOIN main.ac_action_intents AS i USING(intent_id)
+      WHERE i.task_id=? AND a.expires_at>? AND a.revoked_at IS NULL AND a.consumed_at IS NULL
+      ORDER BY a.requested_at,a.approval_id LIMIT ?`, taskId, now(), cap + 1);
+    if (pendingCalls.length > cap || pendingApprovals.length > cap) fail('CHECKPOINT_LIMIT', 'Pending actions or approvals exceed the checkpoint limit');
+    const dispatchWatermark = get(`SELECT COALESCE(MAX(d.dispatch_seq),0) AS value
+      FROM main.ac_action_dispatches AS d JOIN main.ac_action_intents AS i USING(intent_id) WHERE i.task_id=?`, taskId).value;
+    const observationWatermark = get(`SELECT COALESCE(MAX(o.observation_seq),0) AS value
+      FROM main.ac_action_observations AS o JOIN main.ac_action_dispatches AS d USING(dispatch_id)
+      JOIN main.ac_action_intents AS i USING(intent_id) WHERE i.task_id=?`, taskId).value;
+    return { dispatchWatermark, observationWatermark, pendingCalls, pendingApprovals };
   }
 
   return Object.freeze({
     createIntent, findIntent, getIntent, refreshIntentPolicy, getDispatch, requestApproval, approve, revokeApproval,
-    dispatch, markUnknown, recoveryBlockers,
+    dispatch, markUnknown, recoveryBlockers, checkpointReferences,
     getApproval: approvalId => readApproval(approvalId, now()),
     listApprovals: intentId => {
       const at = now();

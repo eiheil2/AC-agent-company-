@@ -105,6 +105,44 @@ export function createCompanyControl(db, {
       projectId: task.project_id, taskId: task.task_id, taskRevision: gate.attested_revision,
       attemptId: gate.attested_attempt_id, gate: gate.gate, decision: 'approved' } });
   }
+  const attestAction = verifyActionEvidence ?? (({ actor, intent, dispatch, observation }) => evidence.reattest(actor, {
+    evidenceRef: observation.evidenceRef,
+    binding: { kind: 'action', projectId: intent.projectId, taskId: intent.taskId, attemptId: dispatch.attemptId, fence: dispatch.fence,
+      intentId: intent.intentId, dispatchId: dispatch.dispatchId, observationHash: sha256ActionObservation(observation) },
+  }));
+  function reconciledTail({ actor, operation, task, checkpoint, subsequentEvents }) {
+    if (!subsequentEvents) return false;
+    const local = new Set(['execution_checkpoint_saved', 'lease_renewed', 'pause_requested', 'task_paused', 'emergency_stopped',
+      'attempt_state_unknown', 'attempt_fenced_by_mode']);
+    const controls = new Set(['action.intent_created', 'action.intent_policy_refreshed', 'action.approval_requested', 'action.approval_granted', 'action.approval_revoked']);
+    const receipts = new Set(['action.dispatched', 'action.receipt_recorded', 'action.result_recorded', 'action.resolved']);
+    const settled = new Set(['succeeded', 'preexecution_failed', 'resolved']);
+    const dispatches = new Map();
+    for (const item of subsequentEvents) {
+      if (local.has(item.type)) continue;
+      if (operation !== 'recover_execution' || !checkpoint.execution) return false;
+      const { intentId, dispatchId, approvalId } = item.details;
+      if (typeof intentId !== 'string') return false;
+      const intent = actions.getIntent(intentId);
+      if (intent?.taskId !== task.task_id || intent.projectId !== task.project_id) return false;
+      if (controls.has(item.type)) {
+        if (item.type.startsWith('action.approval_') && (typeof approvalId !== 'string' || actions.getApproval(approvalId)?.intentId !== intentId)) return false;
+      } else if (receipts.has(item.type) && typeof dispatchId === 'string') dispatches.set(dispatchId, intent);
+      else return false;
+    }
+    for (const pending of checkpoint.execution?.ledger.pendingCalls ?? []) {
+      if (operation !== 'recover_execution') break;
+      const intent = actions.getIntent(pending.intentId);
+      if (intent?.taskId !== task.task_id || intent.projectId !== task.project_id || intent.idempotencyKey !== pending.idempotencyKey) return false;
+      dispatches.set(pending.dispatchId, intent);
+    }
+    for (const [dispatchId, intent] of dispatches) {
+      const dispatch = actions.getDispatch(dispatchId);
+      if (dispatch?.intentId !== intent.intentId || !settled.has(dispatch.state) ||
+          attestAction({ actor, intent, dispatch, observation: dispatch.observation }) !== true) return false;
+    }
+    return true;
+  }
   function verifyTaskRecord(request) {
     const { actor, task, operation, gate, decision, evidenceRef, checkpoint, attempt, artifactRefs } = request;
     const scope = { projectId: task.project_id, taskId: task.task_id };
@@ -113,8 +151,7 @@ export function createCompanyControl(db, {
     if (operation === 'submit') return evidence.hasAttestation(actor, { binding: { ...scope, kind: 'artifact_manifest',
       attemptId: attempt.attempt_id, fence: attempt.fence, taskRevision: task.revision, manifestHash: sha256EvidenceValue(artifactRefs) } });
     if (!checkpoint) return false;
-    if (operation !== 'save_execution' && request.subsequentEvents.some(item => !['execution_checkpoint_saved', 'lease_renewed',
-      'pause_requested', 'task_paused', 'emergency_stopped'].includes(item.type))) return false;
+    if (operation !== 'save_execution' && !reconciledTail(request)) return false;
     return evidence.hasAttestation(actor, { binding: { ...scope, kind: 'execution_checkpoint', attemptId: checkpoint.attemptId,
       eventWatermark: checkpoint.eventWatermark, checkpointHash: sha256EvidenceValue(checkpoint) } });
   }
@@ -146,6 +183,7 @@ export function createCompanyControl(db, {
     verifyRuntimePause,
     canDispatch: () => operating.allows('tasks', { action: 'lease' }),
     recoveryBlockers: taskId => actions.recoveryBlockers(taskId),
+    captureExecutionLedger: taskId => actions.checkpointReferences(taskId),
     onLease({ attempt }) {
       if (attempt.preset_id === null) return true;
       const record = presets.createAgentInstance({ attemptId: attempt.attempt_id, taskId: attempt.task_id,
@@ -173,11 +211,7 @@ export function createCompanyControl(db, {
       }
       return true;
     },
-    verifyEvidence: verifyActionEvidence ?? (({ actor, intent, dispatch, observation }) => evidence.reattest(actor, {
-      evidenceRef: observation.evidenceRef,
-      binding: { kind: 'action', projectId: intent.projectId, taskId: intent.taskId, attemptId: dispatch.attemptId, fence: dispatch.fence,
-        intentId: intent.intentId, dispatchId: dispatch.dispatchId, observationHash: sha256ActionObservation(observation) },
-    })),
+    verifyEvidence: attestAction,
     onEvent: event => { tasks.appendExternalEvent(event); },
   });
   const workspaces = createWorkspaceService(db, {

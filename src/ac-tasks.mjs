@@ -85,6 +85,9 @@ function installTaskSchema(db) {
   const gateColumns = new Set(db.prepare('PRAGMA table_info(ac_task_gate)').all().map(column => column.name));
   if (!gateColumns.has('attested_revision')) db.exec('ALTER TABLE ac_task_gate ADD COLUMN attested_revision INTEGER');
   if (!gateColumns.has('attested_attempt_id')) db.exec('ALTER TABLE ac_task_gate ADD COLUMN attested_attempt_id TEXT');
+  if (!db.prepare('PRAGMA table_info(ac_execution_checkpoint)').all().some(column => column.name === 'execution_json')) {
+    db.exec('ALTER TABLE ac_execution_checkpoint ADD COLUMN execution_json TEXT');
+  }
   db.exec('CREATE INDEX IF NOT EXISTS ac_task_next_start ON ac_task(project_id,state,next_eligible_at,task_id)');
 }
 
@@ -93,7 +96,7 @@ export function createTaskService(db, options = {}) {
   migrateTasks(db);
   const { authorize = () => false, verifyEvidence = () => false, recoveryBlockers = () => undefined,
     onLease = () => true, verifyRuntimePause = () => false, canDispatch = () => true,
-    isGateCurrent = () => true, clock = Date.now } = options;
+    isGateCurrent = () => true, captureExecutionLedger, clock = Date.now } = options;
   const now = () => {
     const time = clock();
     if (!Number.isSafeInteger(time) || time < 0) fail('INVALID_CLOCK', 'Task clock must return epoch milliseconds');
@@ -206,23 +209,74 @@ export function createTaskService(db, options = {}) {
   }
   function checkpointView(cp) {
     return { taskId: cp.task_id, attemptId: cp.attempt_id, eventWatermark: cp.event_watermark,
-      artifactRefs: parse(cp.artifact_refs), recoveryRef: cp.recovery_ref };
+      artifactRefs: parse(cp.artifact_refs), recoveryRef: cp.recovery_ref,
+      ...(cp.execution_json === null ? {} : { execution: parse(cp.execution_json) }) };
   }
-  function checkpointFor(task, actor, operation) {
-    const cp = db.prepare('SELECT * FROM ac_execution_checkpoint WHERE checkpoint_id=?').get(task.current_checkpoint_id ?? null);
-    if (!cp || cp.task_id !== task.task_id || cp.attempt_id !== task.current_attempt_id) fail('CHECKPOINT_REQUIRED', 'A current execution checkpoint is required');
-    const position = db.prepare('SELECT task_id,seq FROM ac_task_event WHERE seq=?').get(cp.event_watermark);
+  function captureCheckpoint(actor, args) {
+    const task = requireTask(args.taskId);
+    const id = who('execution_checkpoint', actor, task);
+    version(task, args.expectedRevision);
+    const attempt = requireLive(task, args, ['running', 'pausing']);
+    if (args.eventWatermark !== watermark(task.task_id)) fail('CONFLICT', 'Execution event watermark changed');
+    const snapshot = { taskId: task.task_id, attemptId: attempt.attempt_id, eventWatermark: args.eventWatermark,
+      recoveryRef: text(args.recoveryRef, 'recovery reference', 512), artifactRefs: refs(args.artifactRefs) };
+    if (captureExecutionLedger) {
+      const ledger = captureExecutionLedger(task.task_id);
+      if (!ledger || !Array.isArray(ledger.pendingCalls) || !Array.isArray(ledger.pendingApprovals)) {
+        fail('RECOVERY_UNAVAILABLE', 'Execution ledger references are unavailable');
+      }
+      snapshot.execution = { version: 1, taskRevision: task.revision, fence: attempt.fence,
+        configVersion: attempt.config_version, ledger };
+    }
+    return { task, id, snapshot };
+  }
+  function checkpointFor(task, actor, operation, handoff) {
+    const checkpointId = handoff?.recovered_checkpoint_id ?? task.current_checkpoint_id;
+    const cp = db.prepare('SELECT * FROM ac_execution_checkpoint WHERE checkpoint_id=?').get(checkpointId ?? null);
+    if (!cp || cp.task_id !== task.task_id || (!handoff && cp.attempt_id !== task.current_attempt_id)) {
+      fail('CHECKPOINT_REQUIRED', 'A current execution checkpoint is required');
+    }
+    const position = db.prepare('SELECT task_id,task_revision FROM ac_task_event WHERE seq=?').get(cp.event_watermark);
     const snapshot = checkpointView(cp);
-    if (position?.task_id !== task.task_id || hash(snapshot) !== cp.digest) fail('INTEGRITY', 'Execution checkpoint integrity check failed');
+    const prior = getAttempt(cp.attempt_id);
+    if (!prior || prior.task_id !== task.task_id || position?.task_id !== task.task_id || hash(snapshot) !== cp.digest) {
+      fail('INTEGRITY', 'Execution checkpoint integrity check failed');
+    }
+    if (snapshot.execution && (snapshot.execution.version !== 1 || snapshot.execution.fence !== prior.fence ||
+        snapshot.execution.configVersion !== prior.config_version || snapshot.execution.taskRevision !== position.task_revision)) {
+      fail('INTEGRITY', 'Execution checkpoint does not match the prior attempt');
+    }
     const subsequent = db.prepare('SELECT seq,type,task_revision,details FROM ac_task_event WHERE task_id=? AND seq>? ORDER BY seq LIMIT 257')
-      .all(task.task_id, cp.event_watermark);
+      .all(task.task_id, cp.event_watermark).map(item => ({ ...item, details: parse(item.details) }));
     if (subsequent.length > 256) fail('CHECKPOINT_STALE', 'Execution checkpoint needs bounded tail verification');
     const first = subsequent[0];
-    if (!first || first.type !== 'execution_checkpoint_saved' || parse(first.details).checkpointId !== cp.checkpoint_id) {
+    if (!first || first.type !== 'execution_checkpoint_saved' || first.details.checkpointId !== cp.checkpoint_id) {
       fail('INTEGRITY', 'Execution checkpoint save event does not match');
     }
+    if (handoff) {
+      let from = prior;
+      let observed = false;
+      const rest = [];
+      for (const item of subsequent) {
+        if (item.type !== 'task_handoff') { rest.push(item); continue; }
+        const transition = item.details;
+        const next = typeof transition.attemptId === 'string' ? getAttempt(transition.attemptId) : null;
+        if (!next || next.task_id !== task.task_id || next.recovered_checkpoint_id !== cp.checkpoint_id ||
+            next.task_revision !== item.task_revision || next.fence !== transition.fence || next.fence <= from.fence ||
+            transition.priorAttemptId !== from.attempt_id || transition.checkpointId !== cp.checkpoint_id ||
+            (observed && from.started_at !== null)) fail('CHECKPOINT_STALE', 'Handoff lineage cannot be verified');
+        from = next;
+        observed = true;
+      }
+      if (!observed || from.attempt_id !== handoff.attempt_id || from.started_at !== null) {
+        fail('CHECKPOINT_STALE', 'Handoff checkpoint is no longer current');
+      }
+      checkEvidence(operation, { actor, task: taskView(task), checkpoint: snapshot, currentWatermark: watermark(task.task_id),
+        subsequentEvents: rest });
+      return cp;
+    }
     checkEvidence(operation, { actor, task: taskView(task), checkpoint: snapshot, currentWatermark: watermark(task.task_id),
-      subsequentEvents: subsequent.map(item => ({ ...item, details: parse(item.details) })) });
+      subsequentEvents: subsequent });
     return cp;
   }
   const expire = (attempt, reason) => {
@@ -399,7 +453,11 @@ export function createTaskService(db, options = {}) {
           if (!recoverable) fail('STATE', 'Task is not available for recovery');
           who('handoff', actor, task, { agentId });
           checkRecovery(taskId);
-          if (prior.started_at !== null || task.current_checkpoint_id !== null) recovered = checkpointFor(task, actor, 'recover_execution');
+          if (prior.started_at !== null || task.current_checkpoint_id !== null) {
+            recovered = checkpointFor(task, actor, 'recover_execution');
+          } else if (prior.recovered_checkpoint_id !== null) {
+            recovered = checkpointFor(task, actor, 'recover_execution', prior);
+          }
         } else if (task.state !== 'ready') fail('STATE', 'Task is not ready');
         if (!prior && agentId !== task.assignee_agent_id) fail('DENIED', 'Initial lease must use the assigned agent');
         if (blockers({ ...task, assignee_agent_id: agentId }).length) fail('GATE', 'Task cannot be dispatched with current prerequisites');
@@ -425,12 +483,29 @@ export function createTaskService(db, options = {}) {
         return { task: taskView(next), attempt: savedAttempt };
       });
     },
+    readHandoffCheckpoint(actor, args) {
+      return tx(() => {
+        const task = requireTask(args.taskId);
+        who('recovery_checkpoint', actor, task, { attemptId: args.attemptId, fence: args.fence });
+        const attempt = requireLive(task, args, ['leased']);
+        if (!attempt.recovered_checkpoint_id) return null;
+        checkRecovery(task.task_id);
+        const checkpoint = checkpointFor(task, actor, 'recover_execution', attempt);
+        const current = captureExecutionLedger ? captureExecutionLedger(task.task_id) : null;
+        return { checkpointId: checkpoint.checkpoint_id, checkpointHash: checkpoint.digest,
+          snapshot: checkpointView(checkpoint), currentLedger: current, sendEligible: false };
+      });
+    },
     start(actor, args) {
       return tx(() => {
         const task = requireTask(args.taskId);
         const id = who('start', actor, task);
         version(task, args.expectedRevision);
         const attempt = requireLive(task, args, ['leased']);
+        if (attempt.recovered_checkpoint_id) {
+          checkRecovery(task.task_id);
+          checkpointFor(task, actor, 'recover_execution', attempt);
+        }
         db.prepare('UPDATE ac_task_attempt SET started_at=? WHERE attempt_id=?').run(now(), attempt.attempt_id);
         return taskView(mutate(task, { state: 'running' }, 'attempt_started', id, { attemptId: attempt.attempt_id }));
       });
@@ -448,32 +523,50 @@ export function createTaskService(db, options = {}) {
         return { leaseUntil };
       });
     },
+    prepareExecutionCheckpoint(actor, args) {
+      return tx(() => {
+        const { snapshot } = captureCheckpoint(actor, args);
+        return { snapshot, checkpointHash: hash(snapshot) };
+      });
+    },
     saveExecutionCheckpoint(actor, args) {
       return tx(() => {
-        const task = requireTask(args.taskId);
-        const id = who('execution_checkpoint', actor, task);
-        version(task, args.expectedRevision);
-        const attempt = requireLive(task, args, ['running', 'pausing']);
-        if (args.eventWatermark !== watermark(task.task_id)) fail('CONFLICT', 'Execution event watermark changed');
-        const snapshot = { taskId: task.task_id, attemptId: attempt.attempt_id, eventWatermark: args.eventWatermark,
-          recoveryRef: text(args.recoveryRef, 'recovery reference', 512), artifactRefs: refs(args.artifactRefs) };
+        const { task, id, snapshot } = captureCheckpoint(actor, args);
+        const checkpointHash = hash(snapshot);
+        if (args.checkpointHash !== undefined && args.checkpointHash !== checkpointHash) {
+          fail('CHECKPOINT_STALE', 'Execution checkpoint references changed');
+        }
         checkEvidence('save_execution', { actor, task: taskView(task), checkpoint: snapshot });
         const checkpointId = randomUUID();
-        db.prepare('INSERT INTO ac_execution_checkpoint VALUES(?,?,?,?,?,?,?,?)')
-          .run(checkpointId, task.task_id, attempt.attempt_id, snapshot.eventWatermark, toJson(snapshot.artifactRefs), snapshot.recoveryRef, hash(snapshot), now());
+        db.prepare(`INSERT INTO ac_execution_checkpoint(checkpoint_id,task_id,attempt_id,event_watermark,
+          artifact_refs,recovery_ref,digest,created_at,execution_json) VALUES(?,?,?,?,?,?,?,?,?)`)
+          .run(checkpointId, task.task_id, snapshot.attemptId, snapshot.eventWatermark, toJson(snapshot.artifactRefs),
+            snapshot.recoveryRef, checkpointHash, now(), snapshot.execution ? toJson(snapshot.execution) : null);
         const next = mutate(task, { current_checkpoint_id: checkpointId }, 'execution_checkpoint_saved', id, { checkpointId, eventWatermark: snapshot.eventWatermark });
-        return { checkpointId, checkpointHash: hash(snapshot), task: taskView(next) };
+        return { checkpointId, checkpointHash, task: taskView(next) };
       });
     },
     verifyContextExecution(actor, args) {
-      const task = requireTask(args.taskId);
-      who('context_execution', actor, task);
-      requireLive(task, args, ['running']);
-      if (task.current_checkpoint_id !== args.checkpointId) fail('CHECKPOINT_STALE', 'Context uses a stale execution checkpoint');
-      checkRecovery(task.task_id);
-      const cp = checkpointFor(task, actor, 'context_execution');
-      if (cp.digest !== args.checkpointHash) fail('INTEGRITY', 'Execution checkpoint hash does not match');
-      return true;
+      const verify = () => {
+        const task = requireTask(args.taskId);
+        who('context_execution', actor, task);
+        requireLive(task, args, ['running']);
+        if (task.current_checkpoint_id !== args.checkpointId) fail('CHECKPOINT_STALE', 'Context uses a stale execution checkpoint');
+        checkRecovery(task.task_id);
+        const cp = checkpointFor(task, actor, 'context_execution');
+        if (cp.digest !== args.checkpointHash) fail('INTEGRITY', 'Execution checkpoint hash does not match');
+        return true;
+      };
+      if (db.isTransaction) return verify();
+      db.exec('BEGIN');
+      try {
+        const result = verify();
+        db.exec('COMMIT');
+        return result;
+      } catch (error) {
+        if (db.isTransaction) db.exec('ROLLBACK');
+        throw error;
+      }
     },
     requestPause(actor, args) {
       return tx(() => {

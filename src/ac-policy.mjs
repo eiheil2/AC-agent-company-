@@ -13,7 +13,7 @@ const identifier = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
 const validId = value => typeof value === 'string' && identifier.test(value);
 const positive = value => Number.isSafeInteger(value) && value > 0;
 const domains = new Set(['tasks', 'actions', 'workspaces', 'skills', 'presets', 'collaboration', 'console', 'evidence', 'usage', 'runtime_profiles', 'context_usage', 'context_selection', 'meetings', 'releases', 'memory', 'agent_profiles', 'backup_replicas', 'operating_mode', 'deletion_impact']);
-const ownedTaskActions = new Set(['start', 'renew_lease', 'execution_checkpoint', 'context_execution', 'submit']);
+const ownedTaskActions = new Set(['start', 'renew_lease', 'execution_checkpoint', 'context_execution', 'recovery_checkpoint', 'submit']);
 const ownedWorkspaceActions = new Set(['readFile', 'writeFiles', 'submitPatch']);
 const adminOnly = new Map([
   ['tasks', new Set(['gate:approval', 'gate:safety', 'gate:merge', 'emergency_stop', 'clear_emergency_stop'])],
