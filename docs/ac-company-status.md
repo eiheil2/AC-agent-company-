@@ -33,6 +33,14 @@ node docs/ac-workspace-pilot.mjs --isolated
 
 模型现场抽检使用相同的短审查目的。OpenCode 的 `opencode/deepseek-v4.1-flash-free`、`agentrouter/gpt-6.2-astra`、`agentrouter/gpt-6.2-sol`、`xingchi/gpt-6.1-sol` 各有成功响应。AGY 也成功完成一次只读审查。`agentrouter/gpt-6.2-sol` 后续透过 AC 动作账本完成一次独立文本试用，保存派发与回执，报告费用为 0。官方免费路由随后的隔离调用触及供应商额度，上游提供了重试时间。[模型试用](ac-runtime-pilot.mjs)
 
+[模型恢复试用](ac-runtime-recovery-pilot.mjs) 使用独立临时控制库。OpenCode 返回文本后，宿主将回执和证据同时提交至 SQLite，随后试用终止 Worker 进程。新进程先确认未知动作阻止交接，再核验回执、接手原任务并执行验收。账本应只显示一次模型派发。运行前将 `AC_PROJECT_OPENCODE_BIN` 指向已配置的 OpenCode v2.3.2，并使用已授权的模型路由。
+
+```sh
+AC_PROJECT_OPENCODE_BIN=/absolute/path/to/opencode node docs/ac-runtime-recovery-pilot.mjs agentrouter/gpt-6.2-sol
+```
+
+回执覆盖适配器已收到并保存的响应。回执落盘前中断仍需供应商查询或人工核证。
+
 ## 本地管理入口
 
 在已有父目录下创建新的项目控制库。下面三个命令使用受信任的本地操作系统账户。选择当前机器的实际目录。

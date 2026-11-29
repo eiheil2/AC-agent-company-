@@ -521,13 +521,15 @@ export function createActionService(db, { authorize, verifyEvidence, clock = Dat
     return dispatch;
   }
 
-  function observe(operation, state, { dispatchId, providerOperationId, observedResult = null, evidenceRef, verificationMethod, errorClass, actor }) {
-    providerOperationId = optionalText(providerOperationId, 'providerOperationId');
-    text(evidenceRef, 'evidenceRef', 4096);
-    verificationMethod = optionalText(verificationMethod, 'verificationMethod');
-    errorClass = optionalText(errorClass, 'errorClass');
-    const resultJson = canonicalJson(observedResult, 'observedResult');
+  function observe(operation, state, input) {
     return write(() => {
+      let { dispatchId, providerOperationId, observedResult = null, evidenceRef, verificationMethod, errorClass, actor } =
+        typeof input === 'function' ? input() : input;
+      providerOperationId = optionalText(providerOperationId, 'providerOperationId');
+      text(evidenceRef, 'evidenceRef', 4096);
+      verificationMethod = optionalText(verificationMethod, 'verificationMethod');
+      errorClass = optionalText(errorClass, 'errorClass');
+      const resultJson = canonicalJson(observedResult, 'observedResult');
       const { intent, dispatch } = currentDispatch(dispatchId);
       const at = now();
       if (dispatch.providerOperationId && providerOperationId && dispatch.providerOperationId !== providerOperationId) {
@@ -626,6 +628,11 @@ export function createActionService(db, { authorize, verifyEvidence, clock = Dat
     recordResult(input) {
       if (!RESULT_STATES.has(input.outcome)) fail('INVALID_ACTION_INPUT', 'Invalid action result outcome');
       return observe('recordResult', input.outcome, input);
+    },
+    // The trusted recovery service resolves and revalidates its stored proof under this write lock.
+    recordRecoveredSuccess(prepare) {
+      if (typeof prepare !== 'function') fail('INVALID_ACTION_INPUT', 'A recovery proof loader is required');
+      return observe('recordResult', 'succeeded', prepare);
     },
     resolvePostExecution: input => observe('resolvePostExecution', 'resolved', input),
   });

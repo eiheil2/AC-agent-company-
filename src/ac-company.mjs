@@ -15,6 +15,7 @@ import { createProviderDeletionService } from './ac-provider-deletion.mjs';
 import { createMeetingService } from './ac-meetings.mjs';
 import { createContextSelectionService } from './ac-context-selection.mjs';
 import { createRuntimeInvocationService } from './ac-runtime-invocation.mjs';
+import { createRuntimeReceiptService } from './ac-runtime-receipts.mjs';
 import { createDeviceAuth } from './ac-device-auth.mjs';
 import { createReleaseService } from './ac-releases.mjs';
 import { createTaskMemoryBridge } from './ac-task-memory.mjs';
@@ -258,6 +259,9 @@ export function createCompanyControl(db, {
     verifyEvidence: attestAction,
     onEvent: event => { tasks.appendExternalEvent(event); },
   });
+  const runtimeReceipts = createRuntimeReceiptService(db, { actions, evidence,
+    authorize: request => findProject(request.taskId) === request.projectId && allow('runtime_receipts', request),
+  });
   const reconciliation = createActionReconciler(actions, {
     ...actionReconciliation,
     authorize: request => findProject(request.taskId) === request.projectId && allow('action_reconciliation', request),
@@ -467,7 +471,7 @@ export function createCompanyControl(db, {
     };
   }
   return Object.freeze({
-    tasks, actions, reconciliation, quota, security: quarantine, workspaces, usage, console, evidence, meetings, releases, runtimeProfiles, contextUsage, contextSelection,
+    tasks, actions, reconciliation, runtimeReceipts, quota, security: quarantine, workspaces, usage, console, evidence, meetings, releases, runtimeProfiles, contextUsage, contextSelection,
     providerDeletes, devices, runtime, memory, memoryConsolidation: consolidation,
     memoryProjections: withMemoryAuthority(projections), memoryDeletion: withMemoryAuthority(impact),
     artifactLinks: withMemoryAuthority(downloads),
