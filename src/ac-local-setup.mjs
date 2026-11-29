@@ -50,7 +50,7 @@ export function initializeLocalCompany({ directory: target, projectId, adminId, 
       const grant = (principalId, domain, actions) => {
         for (const action of actions) policy.setGrant(admin, { principalId, projectId, domain, action, reason, allow: true });
       };
-      grant(adminId, 'tasks', ['create', 'read', 'events', 'schedule', 'set_schedule', 'scan_due', 'lease', 'attempt_config', 'cancel']);
+      grant(adminId, 'tasks', ['create', 'read', 'events', 'schedule', 'set_schedule', 'scan_due', 'lease', 'attempt_config', 'pause', 'cancel']);
       grant(adminId, 'console', ['listTasks', 'readTask', 'readActions']);
       grant(adminId, 'context_usage', ['read']);
       grant(adminId, 'usage', ['getReport']);

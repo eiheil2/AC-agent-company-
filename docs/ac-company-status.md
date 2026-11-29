@@ -29,7 +29,7 @@ node docs/ac-workspace-pilot.mjs
 
 实文件试用以本项目验收文档为基线，在 Linux 私有工作目录收集改动。独立验证者核对候选内容，维护者合并，合并后验收关联到同一补丁和提交。原始文档的字节由试用检查。Linux procfs 支持描述符相对读写。宿主负责工作进程隔离和收集前停止写入。
 
-本地控制台可用 `node company-cli.mjs web` 启动，参数 `--directory`、`--project` 和 `--as` 与状态查询相同。由本机安全环境提供高熵 `AC_COMPANY_CONSOLE_PASSWORD`，登录用户名为 `ac`。监听地址显示在终端，访问范围为同一台机器的 `127.0.0.1`。
+本地控制台可用 `node company-cli.mjs web` 启动，参数 `--directory`、`--project` 和 `--as` 与状态查询相同。由本机安全环境提供高熵 `AC_COMPANY_CONSOLE_PASSWORD`，登录用户名为 `ac`。监听地址显示在终端，访问范围为同一台机器的 `127.0.0.1`。控制台默认只读。本机管理员启用 `--manage` 后可按授权请求暂停或取消任务，提交时填写原因并校验当前修订号。
 
 模型现场抽检使用相同的短审查目的。OpenCode 的 `opencode/deepseek-v4.1-flash-free`、`agentrouter/gpt-6.2-astra`、`agentrouter/gpt-6.2-sol`、`xingchi/gpt-6.1-sol` 各有成功响应。AGY 也成功完成一次只读审查。`agentrouter/gpt-6.2-sol` 后续透过 AC 动作账本完成一次独立文本试用，保存派发与回执，报告费用为 0。官方免费路由随后的隔离调用触及供应商额度，上游提供了重试时间。[模型试用](ac-runtime-pilot.mjs)
 

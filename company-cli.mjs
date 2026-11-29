@@ -21,7 +21,7 @@ ac-company mode --directory DIR --as ADMIN [--mode MODE --revision N --reason TE
 ac-company backup --directory DIR --as ADMIN --backup-dir DIR --key-file FILE --reason TEXT
 ac-company restore-inspect --directory DIR --as ADMIN --backup-dir DIR --key-file FILE --backup-id ID --target-dir DIR
 ac-company status --directory DIR --project PROJECT --as PRINCIPAL [--task TASK]
-ac-company web --directory DIR --project PROJECT --as PRINCIPAL [--port 0]
+ac-company web --directory DIR --project PROJECT --as PRINCIPAL [--port 0] [--manage]
 Local web password comes from AC_COMPANY_CONSOLE_PASSWORD.`;
 function usage(message) {
   console.error(`${message}\n${help}`);
@@ -102,7 +102,7 @@ function executeLocalCommand(db, command, flags) {
 try {
   const { positionals, values } = parseArgs({ allowPositionals: true, options: {
     directory: { type: 'string' }, project: { type: 'string' }, as: { type: 'string' },
-    task: { type: 'string' }, port: { type: 'string' }, help: { type: 'boolean' },
+    task: { type: 'string' }, port: { type: 'string' }, help: { type: 'boolean' }, manage: { type: 'boolean' },
     worker: { type: 'string' }, reason: { type: 'string' }, objective: { type: 'string' }, acceptance: { type: 'string' },
     revision: { type: 'string' }, 'eligible-at': { type: 'string' }, mode: { type: 'string' },
     'backup-dir': { type: 'string' }, 'key-file': { type: 'string' },
@@ -119,24 +119,27 @@ try {
     console.log(JSON.stringify(result, null, 2));
   } else {
     const directory = checkControlDirectory(values.directory);
+    if (values.manage && command !== 'web') throw new Error('Management flag requires the local web console');
     const mutation = localCommands.has(command);
-    const db = new DatabaseSync(join(directory, 'ac.db'), { readOnly: !mutation });
+    const managedWeb = command === 'web' && values.manage;
+    const db = new DatabaseSync(join(directory, 'ac.db'), { readOnly: !mutation && !managedWeb });
     try {
       // The private local OS account is the CLI authority. Actor names are never accepted from a model.
       assertWritableControlDatabase(db);
       if (db.prepare("SELECT COUNT(*) AS total FROM main.sqlite_schema WHERE type='table' AND name IN ('ac_task','ac_policy_clock')").get().total !== 2) {
         throw new Error('An initialized AC control database is required');
       }
+      if (mutation || managedWeb) db.exec('PRAGMA busy_timeout=3000; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL');
       if (backupCommands.has(command)) {
         console.log(JSON.stringify(executeBackupCommand(db, directory, command, values), null, 2));
       } else if (mutation) {
-        db.exec('PRAGMA busy_timeout=3000; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL');
         console.log(JSON.stringify(executeLocalCommand(db, command, values), null, 2));
       } else {
-        const policy = createPolicyService(db, { migrate: false });
+        const managed = managedWeb ? createManagedCompany(db) : null;
+        const policy = managed?.policy ?? createPolicyService(db, { migrate: false });
         const usage = createContextUsageService(db, { migrate: false, authorize: request => policy.authorize({ ...request, domain: 'context_usage' }) });
         let costStore;
-        const view = createConsoleService(db, { authorize: request => policy.authorize({ ...request, domain: 'console' }),
+        const view = managed?.control.console ?? createConsoleService(db, { authorize: request => policy.authorize({ ...request, domain: 'console' }),
           inspectContextUsage: ({ actor: principal, ...scope }) => usage.summary(principal, scope),
           inspectUsage: ({ actor: principal, ...scope }) => {
             costStore ??= createUsageService(db, { migrate: false, authorize: request => policy.authorize({ ...request, domain: 'usage' }) });
@@ -149,7 +152,19 @@ try {
           const port = values.port ?? '0';
           if (values.task || !/^\d{1,5}$/.test(port) || Number(port) > 65535) throw new Error('Invalid console options');
           view.listTasks(actor, { ...input, limit: 1 });
-          const server = createLocalConsoleServer({ view, actor, ...input, password: process.env.AC_COMPANY_CONSOLE_PASSWORD });
+          if (managed && !policy.isHumanAdmin(actor)) throw new Error('Local web management requires an active administrator');
+          const management = managed ? {
+            can({ actor: principal, detail, action }) {
+              return policy.isHumanAdmin(principal) && managed.control.operating.allows('tasks', { action }) &&
+                policy.authorize({ domain: 'tasks', action, actor: principal, task: detail.task });
+            },
+            execute({ actor: principal, taskId, expectedRevision, detail, action, reason }) {
+              if (action === 'cancel') return managed.control.tasks.cancel(principal, { taskId, expectedRevision, reason });
+              return managed.control.tasks.requestPause(principal, { taskId, expectedRevision, reason,
+                attemptId: detail.attempt?.attempt_id, fence: detail.attempt?.fence });
+            },
+          } : undefined;
+          const server = createLocalConsoleServer({ view, actor, ...input, password: process.env.AC_COMPANY_CONSOLE_PASSWORD, management });
           server.listen(Number(port), '127.0.0.1');
           await once(server, 'listening');
           console.log(`AC console at http://127.0.0.1:${server.address().port}/`);

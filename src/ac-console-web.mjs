@@ -1,5 +1,5 @@
 import { createServer } from 'node:http';
-import { timingSafeEqual } from 'node:crypto';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
 
 const labels = Object.freeze({
   draft: '草稿', ready: '就绪', blocked: '阻塞', leased: '已分配', running: '运行中',
@@ -37,8 +37,17 @@ const css = `
   --focus: #7ce6d5;
   --alert: #f2bb71;
   --ok: #9fe7a9;
+  --danger: #ffb1a2;
   font-family: Inter, "Noto Sans SC", system-ui, sans-serif;
 }
+.manage-form { display: flex; align-items: end; flex-wrap: wrap; gap: .65rem 1rem; margin-bottom: .75rem; }
+.manage-form label { display: grid; gap: .35rem; flex: 1 1 16rem; }
+.manage-form input, .manage-form button {
+  font: inherit; padding: .45rem .7rem; border-radius: 5px; border: 1px solid var(--line);
+  background: var(--bg); color: var(--ink);
+}
+.manage-form button { cursor: pointer; color: var(--focus); }
+.manage-form button[value=cancel] { color: var(--danger); }
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); color: var(--ink); font-size: 15px; line-height: 1.55; }
 header, main { width: min(1100px, calc(100% - 32px)); margin: auto; }
@@ -105,7 +114,25 @@ function renderList(view) {
   return shell('项目概览', view.project_id, `<h1>项目任务</h1><p class="muted">本页 ${esc(counts.tasks)} 项 · ${esc(formatTime(freshness.generated_at))}</p><section class="panel">${rows ? `<div class="scroll"><table><thead><tr><th>任务</th><th>状态</th><th>负责人</th><th>事件水位</th></tr></thead><tbody>${rows}</tbody></table></div>` : '<p>本页没有可见任务。</p>'}</section>${view.next_cursor ? `<footer><a href="${nav({ cursor: view.next_cursor })}">下一页</a></footer>` : ''}`);
 }
 
-function renderDetail(view) {
+const taskActions = Object.freeze({ pause: '请求暂停', cancel: '取消任务' });
+const availableActions = task => [
+  ...(task.state === 'running' ? ['pause'] : []),
+  ...(!['completed', 'failed', 'cancelled'].includes(task.state) ? ['cancel'] : []),
+];
+
+function renderManagement(view, actions, token) {
+  if (!actions.length) return '';
+  const { task } = view;
+  const buttons = actions.map(action => `<button type="submit" name="action" value="${esc(action)}">${esc(taskActions[action])}</button>`).join('');
+  return `<section class="panel"><h2>任务操作</h2><form method="post" action="/task-control" class="manage-form">
+    <input type="hidden" name="task" value="${esc(task.task_id)}">
+    <input type="hidden" name="revision" value="${esc(task.revision)}">
+    <input type="hidden" name="token" value="${esc(token)}">
+    <label>操作原因<input name="reason" maxlength="120" required></label>${buttons}
+    </form><p class="muted">暂停需等待运行时确认。取消后仍需处理未决外部动作。</p></section>`;
+}
+
+function renderDetail(view, management = '') {
   const { task, attempt, execution_checkpoint: cp, pending_actions: actions, events, gates, freshness } = view;
   const pending = actions.counts ? Object.entries(actions.counts).map(([state, count]) => [label(state), count]) : [['外部动作', label(actions.status)]];
   if (actions.approvals) pending.push(['待审批', actions.approvals.pending], ['已批准待消费', actions.approvals.approved_unconsumed]);
@@ -122,6 +149,7 @@ function renderDetail(view) {
   const rows = events.entries.map(item => `<tr><td>${esc(item.seq)}</td><td>${esc(item.type)}</td><td>${esc(item.task_revision)}</td><td>${esc(formatTime(item.at))}</td></tr>`).join('');
   const body = `<p><a href="/">返回任务列表</a></p><div class="row"><h1>${esc(task.task_id)}</h1>${status(task.state)}</div>
     <p class="muted">观测于 ${esc(formatTime(freshness.generated_at))} · 事件水位 ${esc(freshness.event_watermark)}</p>
+    ${management}
     <div class="grid">
     <section class="panel"><h2>调度</h2>${fields([['负责人', task.assignee_agent_id], ['记忆模式', label(task.memory_mode)], ['调度器', view.dispatcher_stopped ? '已停止' : '开放'], ['任务修订', task.revision], ['配置版本', task.config_version]])}</section>
     <section class="panel"><h2>执行尝试</h2>${attempt ? fields([['运行时', attempt.runtime_id], ['适配器', attempt.adapter_version], ['Fence', attempt.fence], ['租约', label(attempt.lease_time_status)]]) : '<p class="muted">尚未分配</p>'}</section>
@@ -134,35 +162,84 @@ function renderDetail(view) {
   return shell(task.task_id, task.project_id, body);
 }
 
+function invalidForm() {
+  return Object.assign(new Error('Invalid task form'), { code: 'INVALID' });
+}
+
+async function readTaskForm(req) {
+  const type = req.headers['content-type']?.split(';', 1)[0];
+  const length = Number(req.headers['content-length']);
+  if (type !== 'application/x-www-form-urlencoded' || !Number.isSafeInteger(length) || length < 1 || length > 2048 || req.headers['transfer-encoding']) {
+    throw invalidForm();
+  }
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of req) {
+    total += chunk.length;
+    if (total > length) throw invalidForm();
+    chunks.push(chunk);
+  }
+  if (total !== length) throw invalidForm();
+  const params = new URLSearchParams(Buffer.concat(chunks).toString('utf8'));
+  const fields = ['action', 'task', 'revision', 'token', 'reason'];
+  if ([...params.keys()].length !== fields.length || fields.some(field => params.getAll(field).length !== 1)) throw invalidForm();
+  const taskId = params.get('task');
+  const action = params.get('action');
+  const reason = params.get('reason');
+  const revision = params.get('revision');
+  if (!/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(taskId) || !Object.hasOwn(taskActions, action) ||
+      !/^\d{1,15}$/.test(revision) || Number(revision) < 1 || !reason.trim() ||
+      Buffer.byteLength(reason) > 480 || /[\x00-\x1f\x7f]/.test(reason)) throw invalidForm();
+  return { action, taskId, expectedRevision: Number(revision), token: params.get('token'), reason };
+}
+
 /** The caller binds an authenticated, dedicated local console principal and controls listen(). */
-export function createLocalConsoleServer({ view, actor, projectId, password }) {
+export function createLocalConsoleServer({ view, actor, projectId, password, management }) {
   if (!view || typeof view.getTaskDetail !== 'function' || typeof view.listTasks !== 'function' || !actor ||
-      typeof projectId !== 'string' || typeof password !== 'string' || !/^[A-Za-z0-9_-]{24,128}$/.test(password)) {
+      typeof projectId !== 'string' || typeof password !== 'string' || !/^[A-Za-z0-9_-]{24,128}$/.test(password) ||
+      (management && (typeof management.can !== 'function' || typeof management.execute !== 'function'))) {
     throw new TypeError('A console projection, actor, project and high-entropy password are required');
   }
   const expected = Buffer.from(`Basic ${Buffer.from(`ac:${password}`).toString('base64')}`);
+  const formToken = management ? randomBytes(24).toString('base64url') : null;
   function reply(res, code, body, extra = {}) {
     res.writeHead(code, {
       'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff',
-      'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
-      'Referrer-Policy': 'no-referrer', ...extra,
+      'Content-Security-Policy': `default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action '${management ? 'self' : 'none'}'`,
+      'Referrer-Policy': management ? 'same-origin' : 'no-referrer', ...extra,
     });
     res.end(body);
   }
-  return createServer({ requestTimeout: 5000, headersTimeout: 5000, maxHeaderSize: 8192 }, (req, res) => {
+  return createServer({ requestTimeout: 5000, headersTimeout: 5000, maxHeaderSize: 8192 }, async (req, res) => {
     const address = req.socket.localAddress;
     const expectedHost = address === '127.0.0.1' ? `127.0.0.1:${req.socket.localPort}` : null;
-    if (!expectedHost || req.socket.remoteAddress !== '127.0.0.1' || req.headers.host !== expectedHost || req.headers.origin) {
-      return reply(res, 403, '本机地址校验失败');
+    const origin = `http://${expectedHost}`;
+    const manageRequest = !!management && req.method === 'POST' && req.url === '/task-control';
+    if (!expectedHost || req.socket.remoteAddress !== '127.0.0.1' || req.headers.host !== expectedHost ||
+      (manageRequest ? req.headers.origin !== origin : req.headers.origin !== undefined)) {
+      return reply(res, 403, '本机地址或来源校验失败');
     }
-    if (req.method !== 'GET') return reply(res, 405, '此入口只读', { Allow: 'GET' });
+    if (req.method !== 'GET' && !manageRequest) return reply(res, 405, '此入口只读', { Allow: 'GET' });
     const auth = Buffer.from(req.headers.authorization ?? '');
     if (auth.length !== expected.length || !timingSafeEqual(auth, expected)) {
       return reply(res, 401, 'AC 本地控制台需要登录', { 'WWW-Authenticate': 'Basic realm="AC local console", charset="UTF-8"' });
     }
+    const enabled = (detail, action) => management?.can({ actor, projectId, detail, action }) === true;
     try {
+      if (manageRequest) {
+        const { token, ...command } = await readTaskForm(req);
+        if (token !== formToken) return reply(res, 403, '操作校验已失效，请重新打开任务');
+        const detail = view.getTaskDetail(actor, { projectId, taskId: command.taskId });
+        if (command.expectedRevision !== detail.task.revision) return reply(res, 409, '任务已更新，请重新打开任务');
+        if (!availableActions(detail.task).includes(command.action) || !enabled(detail, command.action)) {
+          return reply(res, 404, '任务操作不可用');
+        }
+        await management.execute({ actor, projectId, detail, ...command });
+        const query = new URLSearchParams({ task: command.taskId });
+        return reply(res, 303, '', { Location: `/?${query}` });
+      }
       if (!req.url?.startsWith('/') || req.url.startsWith('//') || req.url.length > 2048) return reply(res, 400, '请求无效');
-      const url = new URL(req.url, `http://${expectedHost}`);
+      const url = new URL(req.url, origin);
       if (url.pathname !== '/') return reply(res, 404, '页面不可用');
       const params = url.searchParams;
       if ([...params.keys()].some(key => !['task', 'after', 'cursor'].includes(key) || params.getAll(key).length !== 1)) {
@@ -171,15 +248,19 @@ export function createLocalConsoleServer({ view, actor, projectId, password }) {
       if (params.has('task')) {
         const after = params.get('after') ?? '0';
         if (!/^\d{1,15}$/.test(after) || params.has('cursor')) return reply(res, 400, '分页位置无效');
-        return reply(res, 200, renderDetail(view.getTaskDetail(actor, { projectId, taskId: params.get('task'), afterEventSeq: Number(after) })));
+        const detail = view.getTaskDetail(actor, { projectId, taskId: params.get('task'), afterEventSeq: Number(after) });
+        const possible = availableActions(detail.task).filter(action => enabled(detail, action));
+        return reply(res, 200, renderDetail(detail, renderManagement(detail, possible, formToken)));
       }
       if (params.has('after')) return reply(res, 400, '分页位置无效');
       const cursor = params.get('cursor') ?? undefined;
       return reply(res, 200, renderList(view.listTasks(actor, { projectId, cursor })));
     } catch (error) {
-      if (error?.code === 'INVALID') return reply(res, 400, '查询参数无效');
+      if (res.destroyed) return;
+      if (error?.code === 'INVALID') return reply(res, 400, '请求参数无效');
+      if (['CONFLICT', 'STATE', 'STALE_ATTEMPT'].includes(error?.code)) return reply(res, 409, '任务已更新，请重新打开任务');
       if (['NOT_FOUND', 'DENIED', 'UNAVAILABLE'].includes(error?.code)) return reply(res, 404, '任务不可用');
-      return reply(res, 500, '控制台读取失败');
+      return reply(res, 500, '控制台操作失败');
     }
   });
 }
