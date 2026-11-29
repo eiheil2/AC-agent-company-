@@ -3,7 +3,7 @@ import { timingSafeEqual } from 'node:crypto';
 
 const labels = Object.freeze({
   draft: '草稿', ready: '就绪', blocked: '阻塞', leased: '已分配', running: '运行中',
-  waiting_review: '待验收', waiting_approval: '待审批', paused: '已暂停', resuming: '恢复中',
+  waiting_review: '待验收', waiting_approval: '待审批', pausing: '停止中', paused: '已暂停', resuming: '恢复中',
   completed: '已完成', failed: '失败', cancelled: '已取消', unknown: '未知',
   pending: '等待回执', partial: '部分完成', postexecution_failed: '执行后失败', approved: '通过',
   rejected: '拒绝', revoked: '撤销', start: '启动', finish: '完成', acceptance: '验收',

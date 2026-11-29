@@ -76,7 +76,7 @@ export function migrateTasks(db) {
 export function createTaskService(db, options = {}) {
   migrateTasks(db);
   const { authorize = () => false, verifyEvidence = () => false, recoveryBlockers = () => undefined,
-    onLease = () => true, clock = Date.now } = options;
+    onLease = () => true, verifyRuntimePause = () => false, clock = Date.now } = options;
   const now = () => {
     const time = clock();
     if (!Number.isSafeInteger(time) || time < 0) fail('INVALID_CLOCK', 'Task clock must return epoch milliseconds');
@@ -328,7 +328,7 @@ export function createTaskService(db, options = {}) {
         if (gate === 'acceptance' && decision === 'approved') patch.state = 'completed';
         if (gate === 'acceptance' && task.state === 'completed' && decision === 'revoked') patch.state = 'waiting_review';
         if (rule.phase === 'start' && decision !== 'approved') {
-          if (['leased', 'running'].includes(task.state)) {
+          if (['leased', 'running', 'pausing'].includes(task.state)) {
             expire(getAttempt(task.current_attempt_id), 'start_gate_revoked');
             Object.assign(patch, { state: 'unknown', fence: task.fence + 1 });
           } else if (task.state === 'completed') {
@@ -412,7 +412,7 @@ export function createTaskService(db, options = {}) {
         const task = requireTask(args.taskId);
         const id = who('execution_checkpoint', actor, task);
         version(task, args.expectedRevision);
-        const attempt = requireLive(task, args, ['running']);
+        const attempt = requireLive(task, args, ['running', 'pausing']);
         if (args.eventWatermark !== watermark(task.task_id)) fail('CONFLICT', 'Execution event watermark changed');
         const snapshot = { taskId: task.task_id, attemptId: attempt.attempt_id, eventWatermark: args.eventWatermark,
           recoveryRef: text(args.recoveryRef, 'recovery reference', 512), artifactRefs: refs(args.artifactRefs) };
@@ -434,15 +434,52 @@ export function createTaskService(db, options = {}) {
       if (cp.digest !== args.checkpointHash) fail('INTEGRITY', 'Execution checkpoint hash does not match');
       return true;
     },
+    requestPause(actor, args) {
+      return tx(() => {
+        const task = requireTask(args.taskId);
+        const id = who('pause', actor, task);
+        version(task, args.expectedRevision);
+        const attempt = requireLive(task, args, ['running']);
+        const reason = text(args.reason, 'pause reason', 512);
+        return taskView(mutate(task, { state: 'pausing' }, 'pause_requested', id, { attemptId: attempt.attempt_id, reason }));
+      });
+    },
     pause(actor, args) {
       return tx(() => {
         const task = requireTask(args.taskId);
         const id = who('pause', actor, task);
         version(task, args.expectedRevision);
-        const attempt = requireLive(task, args);
-        if (attempt.started_at !== null) checkpointFor(task, actor, 'pause_execution');
+        const attempt = getAttempt(args.attemptId);
+        if (!attempt || task.current_attempt_id !== attempt.attempt_id || attempt.task_id !== task.task_id ||
+            task.fence !== args.fence || attempt.fence !== args.fence || attempt.ended_at !== null ||
+            !['leased', 'pausing'].includes(task.state)) fail('STALE_ATTEMPT', 'Attempt is not awaiting a pause');
+        if (attempt.started_at !== null) {
+          checkpointFor(task, actor, 'pause_execution');
+          const evidenceRef = text(args.runtimeEvidenceRef, 'runtime stop evidence', 512);
+          if (verifyRuntimePause({ actor, task: taskView(task), attempt: { ...attempt }, evidenceRef }) !== true) {
+            fail('EVIDENCE', 'Runtime stop has not been verified');
+          }
+        }
         expire(attempt, 'paused');
         return taskView(mutate(task, { state: 'paused', fence: task.fence + 1 }, 'task_paused', id, { attemptId: attempt.attempt_id }));
+      });
+    },
+    cancel(actor, { taskId, expectedRevision, reason }) {
+      return tx(() => {
+        const task = requireTask(taskId);
+        const id = who('cancel', actor, task);
+        version(task, expectedRevision);
+        if (settled.has(task.state)) fail('STATE', 'Task has a final disposition');
+        const why = text(reason, 'cancellation reason', 512);
+        const attempt = getAttempt(task.current_attempt_id);
+        if (attempt) expire(attempt, 'cancelled');
+        const pending = recoveryBlockers(taskId);
+        if (!Array.isArray(pending)) fail('RECOVERY_UNAVAILABLE', 'External action reconciliation is unavailable');
+        const result = mutate(task, { state: 'cancelled', fence: task.fence + 1 }, 'task_cancelled', id, {
+          reason: why, requiresReconciliation: pending.length > 0,
+        });
+        refreshDependents(taskId, id);
+        return { task: taskView(result), requiresReconciliation: pending.length > 0 };
       });
     },
     submitForReview(actor, args) {
@@ -466,7 +503,7 @@ export function createTaskService(db, options = {}) {
         const why = text(reason, 'emergency reason', 512);
         db.prepare('UPDATE ac_task_control SET stopped=1 WHERE singleton=1').run();
         db.prepare('INSERT INTO ac_task_control_event(action,actor_id,reason,at) VALUES(?,?,?,?)').run('emergency_stop', id, why, now());
-        const tasks = db.prepare("SELECT * FROM ac_task WHERE state IN ('leased','running','ready')").all();
+        const tasks = db.prepare("SELECT * FROM ac_task WHERE state IN ('leased','running','pausing','ready')").all();
         for (const task of tasks) {
           if (task.state === 'ready') { refresh(task, id); continue; }
           const attempt = getAttempt(task.current_attempt_id);

@@ -16,6 +16,7 @@ import { createMeetingService } from './ac-meetings.mjs';
 import { createContextSelectionService } from './ac-context-selection.mjs';
 import { createRuntimeInvocationService } from './ac-runtime-invocation.mjs';
 import { createDeviceAuth } from './ac-device-auth.mjs';
+import { createReleaseService } from './ac-releases.mjs';
 
 /** Compose the AC services on one database owned by the trusted local host. */
 export function createCompanyControl(db, {
@@ -25,11 +26,13 @@ export function createCompanyControl(db, {
   verifySkillEvidence = () => false,
   verifyUsage = () => false,
   verifyRuntimeEvidence = () => false,
+  verifyRuntimePause = () => false,
   inspectReference = () => false,
   verifyContextReference = () => false,
   verifyContextObservation = () => false,
   verifyContextCheckpoint = () => false,
   verifyMeetingReference = () => false,
+  verifyRelease = () => false,
   providerDeletion,
   deviceAuth,
   runtimeInvocation,
@@ -67,7 +70,7 @@ export function createCompanyControl(db, {
       attemptId: attempt.attempt_id, fence: attempt.fence, taskRevision: task.revision, manifestHash: sha256EvidenceValue(artifactRefs) } });
     if (!checkpoint) return false;
     if (operation !== 'save_execution' && request.subsequentEvents.some(item => !['execution_checkpoint_saved', 'lease_renewed',
-      'task_paused', 'emergency_stopped'].includes(item.type))) return false;
+      'pause_requested', 'task_paused', 'emergency_stopped'].includes(item.type))) return false;
     return evidence.hasAttestation(actor, { binding: { ...scope, kind: 'execution_checkpoint', attemptId: checkpoint.attemptId,
       eventWatermark: checkpoint.eventWatermark, checkpointHash: sha256EvidenceValue(checkpoint) } });
   }
@@ -82,6 +85,7 @@ export function createCompanyControl(db, {
     clock,
     authorize: request => allow('tasks', request),
     verifyEvidence: verifyTaskEvidence ?? verifyTaskRecord,
+    verifyRuntimePause,
     recoveryBlockers: taskId => actions.recoveryBlockers(taskId),
     onLease({ attempt }) {
       if (attempt.preset_id === null) return true;
@@ -133,6 +137,7 @@ export function createCompanyControl(db, {
       return verifyResult(request) === true;
     },
   });
+  const releases = createReleaseService(db, { clock, authorize: request => allow('releases', request), verify: verifyRelease });
   const meetings = createMeetingService(db, {
     clock,
     authorize: request => allow('meetings', request),
@@ -237,7 +242,7 @@ export function createCompanyControl(db, {
     };
   }
   return Object.freeze({
-    tasks, actions, workspaces, usage, console, evidence, meetings, runtimeProfiles, contextUsage, contextSelection, providerDeletes, devices, runtime,
+    tasks, actions, workspaces, usage, console, evidence, meetings, releases, runtimeProfiles, contextUsage, contextSelection, providerDeletes, devices, runtime,
     skills: checked(skills), collaboration: checked(collaboration), presets: Object.freeze(presetOperations),
     bindContextVerifier(actor, { taskId, attemptId, fence }) {
       const identity = actor?.principal_id;

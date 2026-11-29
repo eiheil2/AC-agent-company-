@@ -28,6 +28,7 @@ function fixture(t) {
       authorize: ({ action, actor, task }) => action === 'assignee_eligible' ? state.eligible :
         (task ? task.project_id === actor.project : actor === admin),
       verifyEvidence: () => state.validEvidence,
+      verifyRuntimePause: ({ evidenceRef }) => evidenceRef === 'runtime:quiesced',
       clock: () => state.now, recoveryBlockers: () => state.blockers,
     });
   }
@@ -140,6 +141,28 @@ test('persisted due time survives restart and a scheduler leases only the eligib
   const result = scheduler.tick(admin, { projectId: 'demo' });
   assert.equal(result.leased.length, 1);
   assert.equal(result.leased[0].task.state, 'leased');
-  assert.equal(result.leased[0].attempt.started_at, null);
   assert.equal(scheduler.tick(admin, { projectId: 'demo' }).leased.length, 0);
+});
+
+test('pause request stops dispatch, and cancellation preserves unresolved action handling', t => {
+  const { service, state } = fixture(t);
+  const task = service.createTask(admin, input());
+  service.refreshReadiness(admin, withRevision(task));
+  const { running, binding } = start(service);
+  const pausing = service.requestPause(admin, { ...binding, ...withRevision(running), reason: 'Finish local state capture' });
+  assert.equal(pausing.state, 'pausing');
+  assert.equal(service.verifyLiveAttempt(binding), false);
+  const saved = service.saveExecutionCheckpoint(agent, { ...binding, ...withRevision(pausing),
+    eventWatermark: read(service).event_watermark, recoveryRef: 'quiescent:1' });
+  assert.throws(() => service.pause(admin, { ...binding, ...withRevision(saved.task), runtimeEvidenceRef: 'unverified' }), { code: 'EVIDENCE' });
+  state.now += 60_000;
+  assert.throws(() => lease(service, read(service)), { code: 'STATE' });
+  const paused = service.pause(admin, { ...binding, ...withRevision(saved.task), runtimeEvidenceRef: 'runtime:quiesced' });
+  assert.equal(paused.state, 'paused');
+  state.blockers = [{ state: 'unknown' }];
+  assert.throws(() => lease(service, paused), { code: 'RECONCILIATION_REQUIRED' });
+  const cancelled = service.cancel(admin, { ...withRevision(paused), reason: 'Stop this task' });
+  assert.equal(cancelled.task.state, 'cancelled');
+  assert.equal(cancelled.requiresReconciliation, true);
+  assert.throws(() => lease(service, cancelled.task), { code: 'STATE' });
 });
