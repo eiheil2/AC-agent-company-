@@ -1,4 +1,5 @@
 import { hash } from './core.mjs';
+import { sha256EvidenceValue } from './ac-evidence.mjs';
 
 const fail = (code, message) => { throw Object.assign(new Error(message), { code }); };
 const text = (value, name, max = 128) => {
@@ -7,9 +8,9 @@ const text = (value, name, max = 128) => {
 };
 
 /** Persist an exact text invocation before entering the adapter. Reconciliation owns ambiguous returns. */
-export function createRuntimeInvocationService(control, { resolveAdapter, attestReceipt, getPolicyEpoch, admitQuota } = {}) {
+export function createRuntimeInvocationService(control, { resolveAdapter, attestReceipt, getPolicyEpoch, admitQuota, dispatchContext } = {}) {
   if ([resolveAdapter, attestReceipt, getPolicyEpoch].some(hook => typeof hook !== 'function') ||
-      (admitQuota !== undefined && typeof admitQuota !== 'function')) {
+      [admitQuota, dispatchContext].some(hook => hook !== undefined && typeof hook !== 'function')) {
     throw new TypeError('Runtime invocation requires route, receipt and policy authorities');
   }
   const { actions, tasks } = control;
@@ -18,7 +19,21 @@ export function createRuntimeInvocationService(control, { resolveAdapter, attest
     const taskId = text(input.taskId, 'task ID');
     const attemptId = text(input.attemptId, 'attempt ID');
     const step = text(input.step, 'stable logical step');
-    const prompt = text(input.prompt, 'text prompt', 60_000);
+    const usesContext = input.context !== undefined;
+    if (usesContext && (!dispatchContext || input.prompt !== undefined || !input.context?.request)) {
+      fail('CONTEXT_DISPATCH_UNAVAILABLE', 'Checked context requires a configured context transport and an exact request');
+    }
+    const prompt = usesContext ? null : text(input.prompt, 'text prompt', 60_000);
+    let context;
+    let requestHash;
+    if (usesContext) {
+      const { request, contextCheckpointId, references, preparedEvidence, handoffEvidence } = input.context;
+      requestHash = sha256EvidenceValue(request);
+      context = { request: structuredClone(request), contextCheckpointId: text(contextCheckpointId, 'context checkpoint ID'),
+        references: structuredClone(references), preparedEvidence, handoffEvidence };
+    } else {
+      requestHash = hash(prompt);
+    }
     const fence = input.fence;
     const coords = { taskId, attemptId, fence, agentId: actor?.agentId, requireRunning: true };
     const live = () => actor?.agentId && tasks.verifyLiveAttempt(coords);
@@ -26,10 +41,11 @@ export function createRuntimeInvocationService(control, { resolveAdapter, attest
     const task = tasks.getTask(actor, { taskId });
     const binding = await resolveAdapter(Object.freeze({ actor, task, ...coords }));
     signal?.throwIfAborted();
-    if (!binding?.adapter || typeof binding.adapter.sendTask !== 'function' || !binding.route) {
-      fail('RUNTIME_UNAVAILABLE', 'No verified text runtime is available');
+    const adapter = binding?.adapter;
+    const route = binding?.route;
+    if (!route || (usesContext ? typeof adapter?.sendContext !== 'function' : typeof adapter?.sendTask !== 'function')) {
+      fail('RUNTIME_UNAVAILABLE', 'No verified runtime is available for this request');
     }
-    const { adapter, route } = binding;
     const provider = text(route.provider, 'provider');
     const model = text(route.model, 'model', 192);
     const runtimeId = text(route.runtimeId, 'runtime');
@@ -42,14 +58,19 @@ export function createRuntimeInvocationService(control, { resolveAdapter, attest
     if (quotaRouteId !== undefined && admitQuota?.({ actor, projectId: task.project_id, routeId: quotaRouteId }) !== true) {
       fail('QUOTA_PAUSED', 'The configured quota route is unavailable');
     }
-    const args = Object.freeze({ provider, model, runtimeId, adapterVersion, requestHash: hash(prompt),
+    if (context && (context.request.provider !== provider || context.request.model !== model ||
+        !Array.isArray(context.request.tools) || context.request.tools.length !== 0)) {
+      fail('INVALID_RUNTIME_CALL', 'Checked text context must match the leased route and have no tools');
+    }
+    const args = Object.freeze({ provider, model, runtimeId, adapterVersion, requestHash,
+      ...(context === undefined ? {} : { contextCheckpointId: context.contextCheckpointId }),
       ...(quotaRouteId === undefined ? {} : { quotaRouteId }) });
     const logicalAction = `runtime.text:${step}`;
     const targetScope = `runtime:${provider}:${model}`;
     const intent = actions.createIntent({ projectId: task.project_id, taskId, logicalAction, targetScope, args,
       risk: task.risk_level, requiredApproval: task.risk_level === 'elevated' || route.requiresApproval === true,
       policyEpoch: getPolicyEpoch(), actor });
-    return { adapter, attemptId, fence, model, prompt, args, intent, live };
+    return { adapter, attemptId, fence, model, prompt, context, args, intent, live };
   }
   return Object.freeze({
     async prepare(actor, input, { signal } = {}) {
@@ -57,15 +78,43 @@ export function createRuntimeInvocationService(control, { resolveAdapter, attest
       return intent;
     },
     async invoke(actor, input, { signal } = {}) {
-      const { adapter, attemptId, fence, model, prompt, args, intent, live } = await prepare(actor, input, signal);
+      const { adapter, attemptId, fence, model, prompt, context, args, intent, live } = await prepare(actor, input, signal);
       signal?.throwIfAborted();
-      const ticket = actions.dispatch({ intentId: intent.intentId, attemptId, fence, args, invocationId: text(input.invocationId, 'invocation ID'),
-        adapterRequestId: text(input.adapterRequestId, 'adapter request ID'), approvalId: input.approvalId, actor });
+      const invocationId = text(input.invocationId, 'invocation ID');
+      const claim = { intentId: intent.intentId, attemptId, fence, args, invocationId,
+        adapterRequestId: text(input.adapterRequestId, 'adapter request ID'), approvalId: input.approvalId, actor };
+      let ticket;
+      let contextSent = false;
       let response;
       try {
-        signal?.throwIfAborted();
-        response = await adapter.sendTask({ model, prompt }, { signal });
+        if (context) {
+          const scope = { projectId: intent.projectId, taskId: intent.taskId, attemptId, invocationId };
+          response = await dispatchContext({ actor, scope, context, signal, fence,
+            recordDispatch(outbound, validate) {
+              if (sha256EvidenceValue(outbound) !== args.requestHash || ticket) {
+                fail('CONTEXT_USAGE_UNVERIFIED', 'The final request differs from the action intent');
+              }
+              signal?.throwIfAborted();
+              ticket = actions.dispatch(claim, validate);
+            },
+            send(outbound) {
+              if (!ticket || contextSent || sha256EvidenceValue(outbound) !== args.requestHash) {
+                fail('CONTEXT_USAGE_UNVERIFIED', 'A matching unused durable dispatch ticket is required');
+              }
+              signal?.throwIfAborted();
+              if (!live()) fail('STALE_ATTEMPT', 'Attempt expired before the context handoff');
+              contextSent = true;
+              return adapter.sendContext(outbound, { signal });
+            },
+          });
+          if (!contextSent) fail('CONTEXT_USAGE_UNVERIFIED', 'Checked context was not handed to the adapter');
+        } else {
+          ticket = actions.dispatch(claim);
+          signal?.throwIfAborted();
+          response = await adapter.sendTask({ model, prompt }, { signal });
+        }
       } catch (error) {
+        if (!ticket) throw error;
         throw Object.assign(new Error('Runtime invocation requires reconciliation', { cause: error }), {
           code: 'RUNTIME_RECONCILIATION_REQUIRED', dispatchId: ticket.dispatchId,
         });

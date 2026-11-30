@@ -473,7 +473,8 @@ export function createActionService(db, { authorize, verifyEvidence, clock = Dat
     });
   }
 
-  function dispatch({ intentId, args, attemptId, fence, invocationId, adapterRequestId, providerRequestId, approvalId, actor }) {
+  function dispatch({ intentId, args, attemptId, fence, invocationId, adapterRequestId, providerRequestId, approvalId, actor }, validateDispatch) {
+    if (validateDispatch !== undefined && typeof validateDispatch !== 'function') fail('INVALID_ACTION_INPUT', 'Invalid trusted dispatch validator');
     text(attemptId, 'attemptId');
     wholeNumber(fence, 'fence', 1);
     text(invocationId, 'invocationId');
@@ -502,6 +503,7 @@ export function createActionService(db, { authorize, verifyEvidence, clock = Dat
       const claim = Object.freeze({ dispatchId: randomUUID(), intentId, attemptId, fence, invocationId, adapterRequestId,
         providerRequestId, approvalId });
       gate('dispatch', actor, intent, at, { approval, dispatch: claim, args });
+      if (validateDispatch) requireTrustedDecision(validateDispatch, { ...claim, operation: 'dispatch_validation' }, 'ACTION_NOT_AUTHORIZED');
       const dispatchedAt = now();
       if (approval?.expiresAt <= dispatchedAt) fail('APPROVAL_EXPIRED', 'Approval has expired');
       run(`INSERT INTO main.ac_action_dispatches

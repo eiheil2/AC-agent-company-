@@ -8,7 +8,7 @@ const admin = { principal_id: 'admin' };
 const worker = { principal_id: 'worker', agentId: 'worker' };
 const route = { provider: 'fixture', model: 'fixture-text', runtimeId: 'open-code', adapterVersion: '1' };
 
-function fixture(t, sendTask) {
+function fixture(t, sendTask, sendContext, dispatchContext) {
   const db = new DatabaseSync(':memory:');
   t.after(() => db.close());
   let time = 10;
@@ -24,9 +24,9 @@ function fixture(t, sendTask) {
   const binding = { taskId, attemptId: attempt.attempt_id, fence: attempt.fence };
   tasks.start(worker, { ...binding, expectedRevision: task.revision });
   const input = { ...binding, step: 'independent-review', invocationId: 'invoke-1', adapterRequestId: 'request-1', prompt: 'Review exact constraints.' };
-  const service = createRuntimeInvocationService(control, { getPolicyEpoch: () => 1, resolveAdapter: () => ({ route, adapter: { sendTask } }),
-    attestReceipt: () => 'fixture:receipt' });
-  return { control, service, input, expire() { time = 40; } };
+  const service = createRuntimeInvocationService(control, { getPolicyEpoch: () => 1,
+    resolveAdapter: () => ({ route, adapter: { sendTask, sendContext } }), attestReceipt: () => 'fixture:receipt', dispatchContext });
+  return { db, control, service, input, expire() { time = 40; } };
 }
 
 test('model dispatch only occurs after a durable intent and returns untrusted response data', async t => {
@@ -61,4 +61,47 @@ test('errors keep an unknown action and a late successful response cannot advanc
   assert.equal(output.result, null);
   assert.equal(late.control.actions.recoveryBlockers('review').length, 0);
   assert.equal(late.control.tasks.getTask(admin, { taskId: 'review' }).state, 'running');
+});
+
+test('checked context cannot change its request or send twice using the same dispatch', async t => {
+  let sends = 0;
+  const f = fixture(t, () => assert.fail('unexpected text fallback'), ({ model }) => {
+    sends++;
+    return { model, text: 'Verified context reply' };
+  }, ({ context: { request }, recordDispatch, send }) => {
+    const altered = { ...request, maxTokens: request.maxTokens + 1 };
+    assert.throws(() => recordDispatch(altered, () => true), { code: 'CONTEXT_USAGE_UNVERIFIED' });
+    assert.throws(() => send(request), { code: 'CONTEXT_USAGE_UNVERIFIED' });
+    assert.throws(() => recordDispatch(request, () => {
+      assert.equal(f.db.isTransaction, true);
+      return false;
+    }), { code: 'ACTION_NOT_AUTHORIZED' });
+    assert.deepEqual(f.control.actions.recoveryBlockers(f.input.taskId), []);
+    recordDispatch(request, () => true);
+    assert.throws(() => send(altered), { code: 'CONTEXT_USAGE_UNVERIFIED' });
+    const result = send(request);
+    assert.throws(() => send(request), { code: 'CONTEXT_USAGE_UNVERIFIED' });
+    return result;
+  });
+  const { prompt: _prompt, ...input } = f.input;
+  const context = { contextCheckpointId: 'snapshot', request: { provider: route.provider, model: route.model,
+    messages: [], tools: [], maxTokens: 10 } };
+  const result = await f.service.invoke(worker, { ...input, context });
+  assert.equal(result.state, 'observed');
+  assert.equal(sends, 1);
+});
+
+test('lease expiry between durable dispatch and context handoff prevents the send', async t => {
+  const f = fixture(t, undefined, () => assert.fail('An expired attempt must not send'),
+    ({ context: { request }, recordDispatch, send }) => {
+      recordDispatch(request, () => true);
+      f.expire();
+      return send(request);
+    });
+  const { prompt: _prompt, ...input } = f.input;
+  const context = { contextCheckpointId: 'snapshot', request: { provider: route.provider, model: route.model,
+    messages: [], tools: [], maxTokens: 10 } };
+  await assert.rejects(f.service.invoke(worker, { ...input, context }), error =>
+    error.code === 'RUNTIME_RECONCILIATION_REQUIRED' && error.cause?.code === 'STALE_ATTEMPT');
+  assert.equal(f.control.actions.recoveryBlockers(f.input.taskId)[0]?.state, 'unknown');
 });

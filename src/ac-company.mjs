@@ -10,7 +10,8 @@ import { createEvidenceService, sha256ActionObservation, sha256EvidenceValue } f
 import { createPolicyService } from './ac-policy.mjs';
 import { assertWritableControlDatabase } from './ac-control-backup.mjs';
 import { createRuntimeProfileService } from './ac-runtime-profile.mjs';
-import { createContextUsageService } from './ac-context-usage.mjs';
+import { createContextUsageService, makeRuntimeMemoryMessage, prepareContextObservation } from './ac-context-usage.mjs';
+import { hash } from './core.mjs';
 import { createProviderDeletionService } from './ac-provider-deletion.mjs';
 import { createMeetingService } from './ac-meetings.mjs';
 import { createContextSelectionService } from './ac-context-selection.mjs';
@@ -146,14 +147,14 @@ export function createCompanyControl(db, {
     const dispatches = new Map();
     for (const item of subsequentEvents) {
       if (local.has(item.type)) continue;
-      if (operation !== 'recover_execution' || !checkpoint.execution) return false;
+      if (!checkpoint.execution || !['recover_execution', 'context_execution'].includes(operation)) return false;
       const { intentId, dispatchId, approvalId } = item.details;
       if (typeof intentId !== 'string') return false;
       const intent = actions.getIntent(intentId);
       if (intent?.taskId !== task.task_id || intent.projectId !== task.project_id) return false;
       if (controls.has(item.type)) {
         if (item.type.startsWith('action.approval_') && (typeof approvalId !== 'string' || actions.getApproval(approvalId)?.intentId !== intentId)) return false;
-      } else if (receipts.has(item.type) && typeof dispatchId === 'string') dispatches.set(dispatchId, intent);
+      } else if (operation === 'recover_execution' && receipts.has(item.type) && typeof dispatchId === 'string') dispatches.set(dispatchId, intent);
       else return false;
     }
     for (const pending of checkpoint.execution?.ledger.pendingCalls ?? []) {
@@ -434,6 +435,61 @@ export function createCompanyControl(db, {
   }) : null;
   const runtime = runtimeInvocation ? createRuntimeInvocationService({ tasks, actions }, {
     ...runtimeInvocation,
+    dispatchContext: memoryStore && typeof runtimeInvocation.measureContext === 'function' ? ({ actor, scope, context, signal, fence, recordDispatch, send }) => {
+      const { projectId, taskId, attemptId } = scope;
+      const request = { actor, projectId, taskId, attemptId, fence, action: 'memory:get' };
+      const requireMemory = () => {
+        if (actor?.task_id !== taskId || !tasks.verifyLiveAttempt({ taskId, attemptId, fence, agentId: actor?.agentId, requireRunning: true }) ||
+            !memoryAuthority('memory', request)) {
+          throw Object.assign(new Error('Current attempt cannot use model context'), { code: 'DENIED' });
+        }
+      };
+      requireMemory();
+      const contextActor = { principal_id: actor.principal_id, task_id: taskId };
+      return memoryStore.dispatchCanonicalContext(contextActor, {
+        context_checkpoint_id: context.contextCheckpointId, request: context.request, measure: runtimeInvocation.measureContext, signal,
+        dispatch(outbound, dispatchSignal, { revalidate, memoryReferences }) {
+          let observation;
+          recordDispatch(outbound, () => memoryStore.transaction(() => {
+            requireMemory();
+            dispatchSignal?.throwIfAborted();
+            if (!revalidate()) return false;
+            const references = context.references;
+            if (!Array.isArray(references) || references.length > 64) {
+              throw Object.assign(new Error('Context references must be a bounded array'), { code: 'CONTEXT_USAGE_UNVERIFIED' });
+            }
+            const byId = new Map(outbound.messages.map(message => [message.id, message]));
+            const covered = new Set();
+            for (const ref of references) {
+              const message = byId.get(ref.messageId);
+              if (!message || covered.has(ref.messageId) || !memoryReferences.some(source => source.memory_id === ref.memoryId &&
+                  source.revision === ref.revision && source.content_hash === ref.contentHash)) {
+                throw Object.assign(new Error('Memory injection must match a unique checkpoint reference'), { code: 'CONTEXT_USAGE_UNVERIFIED' });
+              }
+              const stored = memoryStore.get(contextActor, { memory_id: ref.memoryId, revision: ref.revision });
+              if (hash(makeRuntimeMemoryMessage(stored, message.id)) !== hash(message)) {
+                throw Object.assign(new Error('Outbound memory differs from the authorized revision'), { code: 'CONTEXT_USAGE_UNVERIFIED' });
+              }
+              covered.add(message.id);
+            }
+            if (outbound.messages.some(message => message.source?.kind === 'memory' && !covered.has(message.id))) {
+              throw Object.assign(new Error('Outbound memory message has no verified reference'), { code: 'CONTEXT_USAGE_UNVERIFIED' });
+            }
+            observation = prepareContextObservation({ outbound, references, usage: contextUsage, actor, scope,
+              preparedEvidence: context.preparedEvidence });
+            return true;
+          }));
+          const response = send(outbound);
+          try {
+            contextUsage.record(actor, { ...observation, phase: 'handed_to_transport', evidenceRef: context.handoffEvidence });
+          } catch (error) {
+            Promise.resolve(response).catch(() => {});
+            throw error;
+          }
+          return response;
+        },
+      });
+    } : undefined,
     admitQuota(request) {
       return quota.assertAvailable(request.actor, request).allowed;
     },

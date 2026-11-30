@@ -856,14 +856,18 @@ export class OperationalStore extends MemoryStore {
     });
     const chain = loadChain();
     const fingerprints = chain.map(({ checkpoint }) => checkpoint.context_hash);
+    const revalidate = () => {
+      const current = loadChain();
+      return current.length === fingerprints.length && current.every(({ checkpoint }, i) => checkpoint.context_hash === fingerprints[i]);
+    };
     return dispatchCheckedContext({
-      request, measure, dispatch, signal,
+      request, measure, signal, revalidate,
+      dispatch: typeof dispatch === 'function' ? (outbound, dispatchSignal) => dispatch(outbound, dispatchSignal, {
+        revalidate,
+        memoryReferences: chain.flatMap(({ body }) => body.memory_revision_refs),
+      }) : dispatch,
       pins: chain.flatMap(({ body }) => body.pinned_items),
       groups: chain.flatMap(({ body }) => body.open_tool_groups),
-      revalidate: () => {
-        const current = loadChain();
-        return current.length === fingerprints.length && current.every(({ checkpoint }, i) => checkpoint.context_hash === fingerprints[i]);
-      },
     });
   }
 
