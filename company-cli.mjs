@@ -7,6 +7,7 @@ import { parseArgs } from 'node:util';
 import { DatabaseSync } from 'node:sqlite';
 import { createConsoleService } from './src/ac-console.mjs';
 import { createLocalConsoleServer } from './src/ac-console-web.mjs';
+import { createConsoleApprovalService } from './src/ac-console-approvals.mjs';
 import { createContextUsageService } from './src/ac-context-usage.mjs';
 import { createActionService } from './src/ac-actions.mjs';
 import { createActionReconciler } from './src/ac-action-reconciliation.mjs';
@@ -197,7 +198,8 @@ try {
                 attemptId: detail.attempt?.attempt_id, fence: detail.attempt?.fence });
             },
           } : undefined;
-          const server = createLocalConsoleServer({ view, actor, ...input, password: process.env.AC_COMPANY_CONSOLE_PASSWORD, management });
+          const approvals = managed ? createConsoleApprovalService(managed) : undefined;
+          const server = createLocalConsoleServer({ view, actor, ...input, password: process.env.AC_COMPANY_CONSOLE_PASSWORD, management, approvals });
           server.listen(Number(port), '127.0.0.1');
           await once(server, 'listening');
           console.log(`AC console at http://127.0.0.1:${server.address().port}/`);

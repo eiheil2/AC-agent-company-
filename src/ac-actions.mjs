@@ -431,18 +431,21 @@ export function createActionService(db, { authorize, verifyEvidence, clock = Dat
     if (expected === undefined) return;
     if (!expected || expected.projectId !== intent.projectId || expected.taskId !== intent.taskId ||
         expected.normalizedArgsHash !== intent.normalizedArgsHash || expected.normalizedArgsHash !== approval.normalizedArgsHash ||
-        expected.policyEpoch !== approval.policyEpoch || expected.expiresAt !== approval.expiresAt) {
+        expected.policyEpoch !== approval.policyEpoch || expected.expiresAt !== approval.expiresAt ||
+        (expected.approvalState !== undefined && expected.approvalState !== approval.state)) {
       fail('APPROVAL_MISMATCH', 'Approval does not match the reviewed request');
     }
   }
 
-  function approve({ approvalId, actor, expected, reason, stepUpProof }) {
+  function approve({ approvalId, actor, expected, reason, stepUpProof }, validateReview) {
+    if (validateReview !== undefined && typeof validateReview !== 'function') fail('INVALID_ACTION_INPUT', 'Invalid trusted approval validator');
     return write(() => {
       const at = now();
       const approval = requireApproval(approvalId, at);
       const intent = requireIntent(approval.intentId);
       matchApproval(approval, intent, expected);
-      gate('approve', actor, intent, at, { approval, stepUpProof });
+      gate('approve', actor, intent, at, { approval, stepUpProof, expected });
+      if (validateReview) requireTrustedDecision(validateReview, { operation: 'approve', actor, intent, approval }, 'ACTION_NOT_AUTHORIZED');
       if (approval.policyEpoch !== intent.policyEpoch) fail('APPROVAL_MISMATCH', 'Approval does not bind the current policy epoch');
       if (approval.state === 'expired') fail('APPROVAL_EXPIRED', 'Approval has expired');
       if (approval.state === 'approved') return approval;
@@ -457,13 +460,15 @@ export function createActionService(db, { authorize, verifyEvidence, clock = Dat
     });
   }
 
-  function revokeApproval({ approvalId, actor, expected, reason }) {
+  function revokeApproval({ approvalId, actor, expected, reason }, validateReview) {
+    if (validateReview !== undefined && typeof validateReview !== 'function') fail('INVALID_ACTION_INPUT', 'Invalid trusted approval validator');
     return write(() => {
       const at = now();
       const approval = requireApproval(approvalId, at);
       const intent = requireIntent(approval.intentId);
       matchApproval(approval, intent, expected);
-      gate('revokeApproval', actor, intent, at, { approval });
+      gate('revokeApproval', actor, intent, at, { approval, expected });
+      if (validateReview) requireTrustedDecision(validateReview, { operation: 'revokeApproval', actor, intent, approval }, 'ACTION_NOT_AUTHORIZED');
       if (approval.state === 'revoked') return approval;
       if (approval.state === 'consumed') fail('APPROVAL_UNAVAILABLE', 'Approval has already been consumed');
       run('UPDATE main.ac_action_approvals SET revoked_at = ? WHERE approval_id = ?', at, approvalId);
@@ -579,21 +584,32 @@ export function createActionService(db, { authorize, verifyEvidence, clock = Dat
     return Object.freeze(rows.map(row => Object.freeze({ ...row })));
   }
 
-  function pendingApprovals({ projectId, taskId, actor, limit = 50 }) {
+  function pendingApprovals({ projectId, taskId, actor, limit = 50, afterApprovalId }) {
     text(projectId, 'projectId');
     text(taskId, 'taskId');
     if (wholeNumber(limit, 'limit', 1) > 100) fail('INVALID_ACTION_INPUT', 'Approval page exceeds 100 entries');
     const at = now();
     const selector = { projectId, taskId };
     gate('listPendingApprovals', actor, selector, at);
+    let after;
+    if (afterApprovalId !== undefined) {
+      text(afterApprovalId, 'approval page position', 128);
+      // Resolve the position after authorization and retain it even after consumption or revocation.
+      after = get(`SELECT a.requested_at AS requestedAt, a.approval_id AS approvalId
+        FROM main.ac_action_approvals a JOIN main.ac_action_intents i USING(intent_id)
+        WHERE i.project_id=? AND i.task_id=? AND a.approval_id=?`, projectId, taskId, afterApprovalId);
+      if (!after) fail('APPROVAL_NOT_FOUND', 'Approval page position is unavailable');
+    }
     const rows = all(`SELECT a.approval_id AS approvalId, a.intent_id AS intentId,
       a.normalized_args_hash AS normalizedArgsHash, a.policy_epoch AS policyEpoch,
       a.expires_at AS expiresAt, a.approved_at AS approvedAt, i.logical_action AS logicalAction, i.risk
       FROM main.ac_action_approvals AS a JOIN main.ac_action_intents AS i USING(intent_id)
       WHERE i.project_id=? AND i.task_id=? AND a.expires_at>? AND a.revoked_at IS NULL AND a.consumed_at IS NULL
-      ORDER BY a.requested_at,a.approval_id LIMIT ?`, projectId, taskId, at, limit + 1);
+        ${after ? 'AND (a.requested_at,a.approval_id)>(?,?)' : ''}
+      ORDER BY a.requested_at,a.approval_id LIMIT ?`, projectId, taskId, at,
+    ...(after ? [after.requestedAt, after.approvalId] : []), limit + 1);
     return { entries: rows.slice(0, limit).map(({ approvedAt, ...entry }) => ({ ...entry, state: approvedAt === null ? 'pending' : 'approved' })),
-      more: rows.length > limit };
+      more: rows.length > limit, nextAfterApprovalId: rows.length > limit ? rows[limit - 1].approvalId : null };
   }
 
   function checkpointReferences(taskId) {

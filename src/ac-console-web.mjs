@@ -19,12 +19,13 @@ const esc = value => String(value ?? '—').replace(/[&<>"']/g, c => ({
 const formatTime = value => Number.isSafeInteger(value) && Math.abs(value) <= 8.64e15 ? new Date(value).toISOString() : '—';
 const status = value => `<span class="state" data-state="${esc(value)}">${esc(label(value))}</span>`;
 const fields = entries => `<dl>${entries.map(([key, value]) => `<dt>${esc(key)}</dt><dd>${esc(value)}</dd>`).join('')}</dl>`;
-const nav = ({ taskId, after, cursor, contextAfter } = {}) => {
+const nav = ({ taskId, after, cursor, contextAfter, afterApprovalId } = {}) => {
   const query = new URLSearchParams();
   if (taskId) query.set('task', taskId);
   if (after != null) query.set('after', String(after));
   if (cursor) query.set('cursor', cursor);
   if (contextAfter != null) query.set('context_after', String(contextAfter));
+  if (afterApprovalId) query.set('approval_after', afterApprovalId);
   return esc(query.size ? `/?${query}` : '/');
 };
 
@@ -136,6 +137,33 @@ function renderManagement(view, actions, token) {
     </form><p class="muted">暂停需等待运行时确认。取消后仍需处理未决外部动作。</p></section>`;
 }
 
+const approvalActions = Object.freeze({ approve: '批准此动作', revoke: '撤销此审批' });
+
+function renderApprovals(view, page, token, positions) {
+  if (!page) return '';
+  if (page.status === 'unavailable') return '<section class="panel"><h2>动作审批</h2><p class="muted">审批明细未获授权或当前不可用。</p></section>';
+  const entries = page.entries.map(entry => {
+    const buttons = entry.allowedActions.map(action => `<button type="submit" name="action" value="${esc(action)}">${esc(approvalActions[action])}</button>`).join('');
+    return `<article class="panel" data-approval="${esc(entry.approvalId)}"><h3>${esc(entry.logicalAction)}</h3>${fields([
+      ['审批编号', entry.approvalId], ['目标', entry.targetScope], ['参数 SHA-256', entry.normalizedArgsHash],
+      ['策略版本', entry.policyEpoch], ['有效期 UTC', formatTime(entry.expiresAt)],
+      ['状态', entry.state === 'pending' ? '待审批' : '已批准待消费'],
+    ])}${entry.stepUpRequired ? '<p class="muted">批准此动作需要增强认证，请使用已配置认证器的管理入口。</p>' : ''}${buttons ? `<form method="post" action="/action-approval" class="manage-form">
+      <input type="hidden" name="task" value="${esc(view.task.task_id)}">
+      <input type="hidden" name="revision" value="${esc(view.task.revision)}">
+      <input type="hidden" name="approval" value="${esc(entry.approvalId)}">
+      <input type="hidden" name="args_hash" value="${esc(entry.normalizedArgsHash)}">
+      <input type="hidden" name="policy_epoch" value="${esc(entry.policyEpoch)}">
+      <input type="hidden" name="expires_at" value="${esc(entry.expiresAt)}">
+      <input type="hidden" name="token" value="${esc(token)}">
+      <label>审批原因<input name="reason" maxlength="120" required></label>${buttons}</form>` : ''}</article>`;
+  }).join('');
+  const next = page.nextAfterApprovalId ? `<p><a href="${nav({ taskId: view.task.task_id,
+    after: positions.afterEventSeq, contextAfter: positions.afterContextSeq,
+    afterApprovalId: page.nextAfterApprovalId })}">下一页动作审批</a></p>` : '';
+  return `<section class="panel"><h2>动作审批</h2><p class="muted">核对目标、参数哈希和有效期后再批准。批准仅保存决定，执行仍须通过当前权限和租约检查。</p>${entries || '<p>没有有效且未消费的审批。</p>'}${next}</section>`;
+}
+
 function renderReferences(view, positions) {
   const page = view.memory_reference_page;
   if (page?.status !== 'observed') {
@@ -147,7 +175,7 @@ function renderReferences(view, positions) {
     return `<tr><td>${esc(entry.seq)}</td><td class="reference">${esc(entry.invocation_id)}<br><small>Attempt：${esc(entry.attempt_id)}</small></td><td>${esc(label(entry.phase))}</td><td>${references}</td><td>${esc(formatTime(entry.at))}</td></tr>`;
   }).join('');
   const next = page.next_after_seq == null ? '' : `<p><a href="${nav({ taskId: view.task.task_id,
-    after: positions.afterEventSeq, contextAfter: page.next_after_seq })}">下一页引用观测</a></p>`;
+    after: positions.afterEventSeq, contextAfter: page.next_after_seq, afterApprovalId: positions.afterApprovalId })}">下一页引用观测</a></p>`;
   return `<section class="panel"><h2>实际记忆引用明细</h2><p class="muted">引用按当前权限重新核对；只展示编号、版本与哈希，不展示正文。交给传输层不等于供应商确认。</p>${rows ? `<div class="scroll"><table><thead><tr><th>观测</th><th>Invocation / Attempt</th><th>阶段</th><th>当前可见引用</th><th>时间 UTC</th></tr></thead><tbody>${rows}</tbody></table></div>` : '<p class="muted">此页没有引用观测。</p>'}${next}</section>`;
 }
 
@@ -177,7 +205,7 @@ function renderDetail(view, management = '', positions = {}) {
     <section class="panel"><h2>验收门禁</h2>${gates.length ? fields(gates.map(gate => [label(gate.gate), label(gate.decision)])) : '<p class="muted">没有记录</p>'}</section>
     <section class="panel"><h2>资源观测</h2>${fields([...costs, ...memory])}</section>
     </div>${renderReferences(view, positions)}<section class="panel"><h2>事件</h2><div class="scroll"><table><thead><tr><th>序号</th><th>类型</th><th>修订</th><th>时间 UTC</th></tr></thead><tbody>${rows}</tbody></table></div></section>
-    ${events.next_after_seq != null ? `<footer><a href="${nav({ taskId: task.task_id, after: events.next_after_seq, contextAfter: positions.afterContextSeq })}">更早页面之后的事件</a></footer>` : ''}`;
+    ${events.next_after_seq != null ? `<footer><a href="${nav({ taskId: task.task_id, after: events.next_after_seq, contextAfter: positions.afterContextSeq, afterApprovalId: positions.afterApprovalId })}">更早页面之后的事件</a></footer>` : ''}`;
   return shell(task.task_id, task.project_id, body);
 }
 
@@ -185,7 +213,7 @@ function invalidForm() {
   return Object.assign(new Error('Invalid task form'), { code: 'INVALID' });
 }
 
-async function readTaskForm(req) {
+async function readForm(req, fields) {
   const type = req.headers['content-type']?.split(';', 1)[0];
   const length = Number(req.headers['content-length']);
   if (type !== 'application/x-www-form-urlencoded' || !Number.isSafeInteger(length) || length < 1 || length > 2048 || req.headers['transfer-encoding']) {
@@ -200,8 +228,12 @@ async function readTaskForm(req) {
   }
   if (total !== length) throw invalidForm();
   const params = new URLSearchParams(Buffer.concat(chunks).toString('utf8'));
-  const fields = ['action', 'task', 'revision', 'token', 'reason'];
   if ([...params.keys()].length !== fields.length || fields.some(field => params.getAll(field).length !== 1)) throw invalidForm();
+  return params;
+}
+
+async function readTaskForm(req) {
+  const params = await readForm(req, ['action', 'task', 'revision', 'token', 'reason']);
   const taskId = params.get('task');
   const action = params.get('action');
   const reason = params.get('reason');
@@ -212,11 +244,31 @@ async function readTaskForm(req) {
   return { action, taskId, expectedRevision: Number(revision), token: params.get('token'), reason };
 }
 
+async function readApprovalForm(req) {
+  const params = await readForm(req, ['action', 'task', 'revision', 'approval', 'args_hash', 'policy_epoch', 'expires_at', 'token', 'reason']);
+  const number = (field, minimum) => {
+    const value = params.get(field);
+    if (!/^\d{1,16}$/.test(value) || !Number.isSafeInteger(Number(value)) || Number(value) < minimum) throw invalidForm();
+    return Number(value);
+  };
+  const action = params.get('action');
+  const taskId = params.get('task');
+  const approvalId = params.get('approval');
+  const normalizedArgsHash = params.get('args_hash');
+  const reason = params.get('reason');
+  if (!Object.hasOwn(approvalActions, action) || ![taskId, approvalId].every(value => /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(value)) ||
+      !/^[a-f0-9]{64}$/.test(normalizedArgsHash) || !reason.trim() || !reason.isWellFormed() ||
+      Buffer.byteLength(reason) > 480 || /[\x00-\x1f\x7f]/.test(reason)) throw invalidForm();
+  return { action, taskId, approvalId, normalizedArgsHash, expectedRevision: number('revision', 1),
+    policyEpoch: number('policy_epoch', 0), expiresAt: number('expires_at', 1), token: params.get('token'), reason };
+}
+
 /** The caller binds an authenticated, dedicated local console principal and controls listen(). */
-export function createLocalConsoleServer({ view, actor, projectId, password, management }) {
+export function createLocalConsoleServer({ view, actor, projectId, password, management, approvals }) {
   if (!view || typeof view.getTaskDetail !== 'function' || typeof view.listTasks !== 'function' || !actor ||
       typeof projectId !== 'string' || typeof password !== 'string' || !/^[A-Za-z0-9_-]{24,128}$/.test(password) ||
-      (management && (typeof management.can !== 'function' || typeof management.execute !== 'function'))) {
+      (management && (typeof management.can !== 'function' || typeof management.execute !== 'function')) ||
+      (approvals && (!management || typeof approvals.list !== 'function' || typeof approvals.decide !== 'function'))) {
     throw new TypeError('A console projection, actor, project and high-entropy password are required');
   }
   const expected = Buffer.from(`Basic ${Buffer.from(`ac:${password}`).toString('base64')}`);
@@ -233,7 +285,8 @@ export function createLocalConsoleServer({ view, actor, projectId, password, man
     const address = req.socket.localAddress;
     const expectedHost = address === '127.0.0.1' ? `127.0.0.1:${req.socket.localPort}` : null;
     const origin = `http://${expectedHost}`;
-    const manageRequest = !!management && req.method === 'POST' && req.url === '/task-control';
+    const approvalRequest = !!approvals && req.method === 'POST' && req.url === '/action-approval';
+    const manageRequest = !!management && req.method === 'POST' && (req.url === '/task-control' || approvalRequest);
     if (!expectedHost || req.socket.remoteAddress !== '127.0.0.1' || req.headers.host !== expectedHost ||
       (manageRequest ? req.headers.origin !== origin : req.headers.origin !== undefined)) {
       return reply(res, 403, '本机地址或来源校验失败');
@@ -246,14 +299,18 @@ export function createLocalConsoleServer({ view, actor, projectId, password, man
     const enabled = (detail, action) => management?.can({ actor, projectId, detail, action }) === true;
     try {
       if (manageRequest) {
-        const { token, ...command } = await readTaskForm(req);
+        const { token, ...command } = await (approvalRequest ? readApprovalForm(req) : readTaskForm(req));
         if (token !== formToken) return reply(res, 403, '操作校验已失效，请重新打开任务');
         const detail = view.getTaskDetail(actor, { projectId, taskId: command.taskId });
         if (command.expectedRevision !== detail.task.revision) return reply(res, 409, '任务已更新，请重新打开任务');
-        if (!availableActions(detail.task).includes(command.action) || !enabled(detail, command.action)) {
-          return reply(res, 404, '任务操作不可用');
+        if (approvalRequest) {
+          await approvals.decide(actor, { projectId, ...command });
+        } else {
+          if (!availableActions(detail.task).includes(command.action) || !enabled(detail, command.action)) {
+            return reply(res, 404, '任务操作不可用');
+          }
+          await management.execute({ actor, projectId, detail, ...command });
         }
-        await management.execute({ actor, projectId, detail, ...command });
         const query = new URLSearchParams({ task: command.taskId });
         return reply(res, 303, '', { Location: `/?${query}` });
       }
@@ -261,26 +318,35 @@ export function createLocalConsoleServer({ view, actor, projectId, password, man
       const url = new URL(req.url, origin);
       if (url.pathname !== '/') return reply(res, 404, '页面不可用');
       const params = url.searchParams;
-      if ([...params.keys()].some(key => !['task', 'after', 'cursor', 'context_after'].includes(key) || params.getAll(key).length !== 1)) {
+      if ([...params.keys()].some(key => !['task', 'after', 'cursor', 'context_after', 'approval_after'].includes(key) || params.getAll(key).length !== 1)) {
         return reply(res, 400, '查询参数无效');
       }
       if (params.has('task')) {
         const after = params.get('after') ?? '0';
         const contextAfter = params.get('context_after') ?? '0';
         if (!/^\d{1,15}$/.test(after) || !/^\d{1,15}$/.test(contextAfter) || params.has('cursor')) return reply(res, 400, '分页位置无效');
-        const positions = { afterEventSeq: Number(after), afterContextSeq: Number(contextAfter) };
+        const afterApprovalId = params.get('approval_after') ?? undefined;
+        if (afterApprovalId !== undefined && !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(afterApprovalId)) {
+          return reply(res, 400, '审批分页位置无效');
+        }
+        const positions = { afterEventSeq: Number(after), afterContextSeq: Number(contextAfter), afterApprovalId };
         const detail = view.getTaskDetail(actor, { projectId, taskId: params.get('task'), ...positions });
         const possible = availableActions(detail.task).filter(action => enabled(detail, action));
-        return reply(res, 200, renderDetail(detail, renderManagement(detail, possible, formToken), positions));
+        let approvalPage;
+        if (approvals) {
+          try { approvalPage = approvals.list(actor, { projectId, taskId: detail.task.task_id, afterApprovalId }); }
+          catch { approvalPage = { status: 'unavailable' }; }
+        }
+        return reply(res, 200, renderDetail(detail, renderManagement(detail, possible, formToken) + renderApprovals(detail, approvalPage, formToken, positions), positions));
       }
-      if (params.has('after') || params.has('context_after')) return reply(res, 400, '分页位置无效');
+      if (params.has('after') || params.has('context_after') || params.has('approval_after')) return reply(res, 400, '分页位置无效');
       const cursor = params.get('cursor') ?? undefined;
       return reply(res, 200, renderList(view.listTasks(actor, { projectId, cursor })));
     } catch (error) {
       if (res.destroyed) return;
-      if (error?.code === 'INVALID') return reply(res, 400, '请求参数无效');
-      if (['CONFLICT', 'STATE', 'STALE_ATTEMPT'].includes(error?.code)) return reply(res, 409, '任务已更新，请重新打开任务');
-      if (['NOT_FOUND', 'DENIED', 'UNAVAILABLE'].includes(error?.code)) return reply(res, 404, '任务不可用');
+      if (['INVALID', 'INVALID_ACTION_INPUT'].includes(error?.code)) return reply(res, 400, '请求参数无效');
+      if (['CONFLICT', 'STATE', 'STALE_ATTEMPT', 'APPROVAL_MISMATCH', 'APPROVAL_EXPIRED', 'APPROVAL_UNAVAILABLE', 'ACTION_STATE_CONFLICT'].includes(error?.code)) return reply(res, 409, '任务或审批已更新，请重新打开任务');
+      if (['NOT_FOUND', 'DENIED', 'UNAVAILABLE', 'APPROVAL_NOT_FOUND', 'ACTION_NOT_AUTHORIZED', 'STEP_UP_REQUIRED'].includes(error?.code)) return reply(res, 404, '任务操作不可用');
       return reply(res, 500, '控制台操作失败');
     }
   });

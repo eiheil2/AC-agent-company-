@@ -235,8 +235,9 @@ export function createCompanyControl(db, {
     clock,
     authorize(request) {
       const { intent, operation, actor, dispatch } = request;
-      const task = db.prepare('SELECT project_id,risk_level FROM ac_task WHERE task_id=?').get(intent.taskId);
+      const task = db.prepare('SELECT project_id,risk_level,revision FROM ac_task WHERE task_id=?').get(intent.taskId);
       if (!task || task.project_id !== intent.projectId) return false;
+      if (request.expected?.taskRevision !== undefined && request.expected.taskRevision !== task.revision) return false;
       if (operation === 'dispatch' && ((task.risk_level === 'elevated' || intent.risk === 'elevated') && !request.approval ||
         !actor?.agentId || !tasks.verifyLiveAttempt({ taskId: intent.taskId, attemptId: dispatch.attemptId,
           agentId: actor.agentId, fence: dispatch.fence, requireRunning: true }))) return false;

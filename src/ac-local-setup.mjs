@@ -51,7 +51,7 @@ export function initializeLocalCompany({ directory: target, projectId, adminId, 
         for (const action of actions) policy.setGrant(admin, { principalId, projectId, domain, action, reason, allow: true });
       };
       grant(adminId, 'tasks', ['create', 'read', 'events', 'schedule', 'set_schedule', 'scan_due', 'lease', 'attempt_config', 'pause', 'cancel']);
-      grant(adminId, 'console', ['listTasks', 'readTask', 'readActions', 'readContextUsage']);
+      grant(adminId, 'console', ['listTasks', 'readTask', 'readActions', 'readContextUsage', 'readApprovals']);
       grant(adminId, 'context_usage', ['read']);
       grant(adminId, 'usage', ['getReport']);
       grant(adminId, 'action_reconciliation', ['list']);

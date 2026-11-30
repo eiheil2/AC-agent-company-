@@ -29,7 +29,7 @@ node docs/ac-workspace-pilot.mjs --isolated
 
 实文件试用以本项目验收文档为基线，在 Linux 私有工作目录收集改动。`--isolated` 启用 Bubblewrap，使用只读检出目录、独立网络命名空间和受限临时目录执行固定校验命令。独立验证者核对候选内容，维护者合并，合并后验收关联到同一补丁和提交。生产部署负责 CPU、内存和进程数配额。
 
-本地控制台可用 `node company-cli.mjs web` 启动，参数 `--directory`、`--project` 和 `--as` 与状态查询相同。由本机安全环境提供高熵 `AC_COMPANY_CONSOLE_PASSWORD`，登录用户名为 `ac`。监听地址显示在终端，访问范围为同一台机器的 `127.0.0.1`。控制台默认只读。本机管理员启用 `--manage` 后可按授权请求暂停或取消任务，提交时填写原因并校验当前修订号。
+本地控制台可用 `node company-cli.mjs web` 启动，参数 `--directory`、`--project` 和 `--as` 与状态查询相同。由本机安全环境提供高熵 `AC_COMPANY_CONSOLE_PASSWORD`，登录用户名为 `ac`。监听地址显示在终端，访问范围为同一台机器的 `127.0.0.1`。控制台默认只读。本机管理员启用 `--manage` 后可按授权请求暂停、取消任务或处理动作审批，提交时填写原因并校验当前修订号。
 
 模型现场抽检使用相同的短审查目的。OpenCode 的 `opencode/deepseek-v4.1-flash-free`、`agentrouter/gpt-6.2-astra`、`agentrouter/gpt-6.2-sol`、`xingchi/gpt-6.1-sol` 各有成功响应。AGY 也成功完成一次只读审查。`agentrouter/gpt-6.2-sol` 后续透过 AC 动作账本完成一次独立文本试用，保存派发与回执，报告费用为 0。官方免费路由随后的隔离调用触及供应商额度，上游提供了重试时间。[模型试用](ac-runtime-pilot.mjs)
 
@@ -52,6 +52,14 @@ AC_PROJECT_OPENCODE_BIN=/absolute/path/to/opencode node docs/ac-runtime-recovery
 任务页提供按观测序号分页的引用明细，列出 invocation、Attempt、阶段、当前可见的记忆 ID/版本及内容和消息哈希，不返回正文、提示词或证据文件。每页最多 50 条观测；`context_after` 与事件分页位置互相独立。交给传输层仍不等于供应商确认。
 
 明细除 `console.readTask` 外，还要求 `console.readContextUsage` 和 `context_usage.read`。受信宿主的 `verifyContextReference` 在每次读回时核对来源；撤权或删除后不再返回相关引用，历史阶段不被改写。新建本地管理员获得控制台明细权限，已有项目须显式授予。未配置来源核证器的独立 CLI 不能据历史记录重新公开引用，只能显示阶段及空的可见引用列表。
+
+### 本机动作审批
+
+`web --manage` 的任务页列出有效且未消费的审批，保留数据库重开前的原审批编号、目标、参数哈希、策略版本和有效期。每页最多 50 条；`approval_after` 按原审批记录定位，前一页批准或撤销后仍可继续翻页。页面不返回模型提示词或参数正文。
+
+查看需要当前人类管理员资格、项目成员身份、`tasks.read`、`console.readTask`、`console.readApprovals` 和 `actions.listPendingApprovals`。批准或撤销还需相应 `actions.approve` / `actions.revokeApproval` 授权。新建本地控制库会授予管理员这些管理权限，已有库须显式配置。提交同时验证本机来源、表单令牌、任务修订、原审批状态、参数哈希、策略版本和有效期，并在账本写事务内复验权限。维护、受限和应急模式拒绝此管理入口。
+
+批准只保存审查决定，运行时再次校验当前租约、权限和审批后才能派发；成功派发只消费一次。高风险动作保留增强认证要求，本机表单只提供有权限的撤销操作，核准须由已配置认证器的受信管理入口完成。HTTP 与 SQLite 联测使用可核验的模拟模型传输，真实供应商待审批导出与恢复能力仍按适配器单独验收。
 
 ## 备份接手与分支发布
 
