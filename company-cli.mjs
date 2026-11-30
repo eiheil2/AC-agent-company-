@@ -162,6 +162,7 @@ try {
         let costStore;
         const view = managed?.control.console ?? createConsoleService(db, { authorize: request => policy.authorize({ ...request, domain: 'console' }),
           inspectContextUsage: ({ actor: principal, ...scope }) => usage.summary(principal, scope),
+          inspectContextReferences: ({ actor: principal, ...scope }) => usage.list(principal, scope),
           inspectUsage: ({ actor: principal, ...scope }) => {
             costStore ??= createUsageService(db, { migrate: false, authorize: request => policy.authorize({ ...request, domain: 'usage' }) });
             return costStore.getReport(principal, scope);

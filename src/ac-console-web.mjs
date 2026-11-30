@@ -9,6 +9,7 @@ const labels = Object.freeze({
   rejected: '拒绝', revoked: '撤销', start: '启动', finish: '完成', acceptance: '验收',
   observed: '已读取', unavailable: '不可用', ended: '已结束', expired: '已过期', unexpired: '有效',
   artifact: '产物', context: '上下文', normal: '正常', read_only: '只读', no_memory: '无记忆', isolated: '隔离',
+  retrieved: '检索返回', prepared: '准备注入', handed_to_transport: '交给传输层', provider_confirmed: '供应商确认',
 });
 const label = value => Object.hasOwn(labels, value) ? labels[value] : value ?? '—';
 
@@ -18,11 +19,12 @@ const esc = value => String(value ?? '—').replace(/[&<>"']/g, c => ({
 const formatTime = value => Number.isSafeInteger(value) && Math.abs(value) <= 8.64e15 ? new Date(value).toISOString() : '—';
 const status = value => `<span class="state" data-state="${esc(value)}">${esc(label(value))}</span>`;
 const fields = entries => `<dl>${entries.map(([key, value]) => `<dt>${esc(key)}</dt><dd>${esc(value)}</dd>`).join('')}</dl>`;
-const nav = ({ taskId, after, cursor } = {}) => {
+const nav = ({ taskId, after, cursor, contextAfter } = {}) => {
   const query = new URLSearchParams();
   if (taskId) query.set('task', taskId);
   if (after != null) query.set('after', String(after));
   if (cursor) query.set('cursor', cursor);
+  if (contextAfter != null) query.set('context_after', String(contextAfter));
   return esc(query.size ? `/?${query}` : '/');
 };
 
@@ -94,6 +96,8 @@ table { width: 100%; border-collapse: collapse; }
 th, td { padding: .7rem .75rem; text-align: left; border-bottom: 1px solid var(--line); }
 th { color: var(--muted); font-weight: 600; font-size: .86rem; }
 td a, dd { overflow-wrap: anywhere; }
+.reference { overflow-wrap: anywhere; }
+.reference code { font-size: .83rem; }
 dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: .45rem .85rem; margin: 0; }
 dt { color: var(--muted); }
 dd { margin: 0; }
@@ -132,7 +136,22 @@ function renderManagement(view, actions, token) {
     </form><p class="muted">暂停需等待运行时确认。取消后仍需处理未决外部动作。</p></section>`;
 }
 
-function renderDetail(view, management = '') {
+function renderReferences(view, positions) {
+  const page = view.memory_reference_page;
+  if (page?.status !== 'observed') {
+    return '<section class="panel"><h2>实际记忆引用明细</h2><p class="muted">明细未获授权或观测来源不可用。</p></section>';
+  }
+  const rows = page.entries.map(entry => {
+    const references = entry.references.length ? entry.references.map(ref => `<div class="reference"><code>${esc(ref.memoryId)} @ ${esc(ref.revision)}</code><br><small>内容 SHA-256：${esc(ref.contentHash)}</small>${ref.messageId ? `<br><small>消息：${esc(ref.messageId)} · ${esc(ref.messageHash)}</small>` : ''}</div>`).join('')
+      : '<span class="muted">没有当前可见引用（可能为空或已不可读）。</span>';
+    return `<tr><td>${esc(entry.seq)}</td><td class="reference">${esc(entry.invocation_id)}<br><small>Attempt：${esc(entry.attempt_id)}</small></td><td>${esc(label(entry.phase))}</td><td>${references}</td><td>${esc(formatTime(entry.at))}</td></tr>`;
+  }).join('');
+  const next = page.next_after_seq == null ? '' : `<p><a href="${nav({ taskId: view.task.task_id,
+    after: positions.afterEventSeq, contextAfter: page.next_after_seq })}">下一页引用观测</a></p>`;
+  return `<section class="panel"><h2>实际记忆引用明细</h2><p class="muted">引用按当前权限重新核对；只展示编号、版本与哈希，不展示正文。交给传输层不等于供应商确认。</p>${rows ? `<div class="scroll"><table><thead><tr><th>观测</th><th>Invocation / Attempt</th><th>阶段</th><th>当前可见引用</th><th>时间 UTC</th></tr></thead><tbody>${rows}</tbody></table></div>` : '<p class="muted">此页没有引用观测。</p>'}${next}</section>`;
+}
+
+function renderDetail(view, management = '', positions = {}) {
   const { task, attempt, execution_checkpoint: cp, pending_actions: actions, events, gates, freshness } = view;
   const pending = actions.counts ? Object.entries(actions.counts).map(([state, count]) => [label(state), count]) : [['外部动作', label(actions.status)]];
   if (actions.approvals) pending.push(['待审批', actions.approvals.pending], ['已批准待消费', actions.approvals.approved_unconsumed]);
@@ -157,8 +176,8 @@ function renderDetail(view, management = '') {
     <section class="panel"><h2>外部动作</h2>${fields(pending)}</section>
     <section class="panel"><h2>验收门禁</h2>${gates.length ? fields(gates.map(gate => [label(gate.gate), label(gate.decision)])) : '<p class="muted">没有记录</p>'}</section>
     <section class="panel"><h2>资源观测</h2>${fields([...costs, ...memory])}</section>
-    </div><section class="panel"><h2>事件</h2><div class="scroll"><table><thead><tr><th>序号</th><th>类型</th><th>修订</th><th>时间 UTC</th></tr></thead><tbody>${rows}</tbody></table></div></section>
-    ${events.next_after_seq != null ? `<footer><a href="${nav({ taskId: task.task_id, after: events.next_after_seq })}">更早页面之后的事件</a></footer>` : ''}`;
+    </div>${renderReferences(view, positions)}<section class="panel"><h2>事件</h2><div class="scroll"><table><thead><tr><th>序号</th><th>类型</th><th>修订</th><th>时间 UTC</th></tr></thead><tbody>${rows}</tbody></table></div></section>
+    ${events.next_after_seq != null ? `<footer><a href="${nav({ taskId: task.task_id, after: events.next_after_seq, contextAfter: positions.afterContextSeq })}">更早页面之后的事件</a></footer>` : ''}`;
   return shell(task.task_id, task.project_id, body);
 }
 
@@ -242,17 +261,19 @@ export function createLocalConsoleServer({ view, actor, projectId, password, man
       const url = new URL(req.url, origin);
       if (url.pathname !== '/') return reply(res, 404, '页面不可用');
       const params = url.searchParams;
-      if ([...params.keys()].some(key => !['task', 'after', 'cursor'].includes(key) || params.getAll(key).length !== 1)) {
+      if ([...params.keys()].some(key => !['task', 'after', 'cursor', 'context_after'].includes(key) || params.getAll(key).length !== 1)) {
         return reply(res, 400, '查询参数无效');
       }
       if (params.has('task')) {
         const after = params.get('after') ?? '0';
-        if (!/^\d{1,15}$/.test(after) || params.has('cursor')) return reply(res, 400, '分页位置无效');
-        const detail = view.getTaskDetail(actor, { projectId, taskId: params.get('task'), afterEventSeq: Number(after) });
+        const contextAfter = params.get('context_after') ?? '0';
+        if (!/^\d{1,15}$/.test(after) || !/^\d{1,15}$/.test(contextAfter) || params.has('cursor')) return reply(res, 400, '分页位置无效');
+        const positions = { afterEventSeq: Number(after), afterContextSeq: Number(contextAfter) };
+        const detail = view.getTaskDetail(actor, { projectId, taskId: params.get('task'), ...positions });
         const possible = availableActions(detail.task).filter(action => enabled(detail, action));
-        return reply(res, 200, renderDetail(detail, renderManagement(detail, possible, formToken)));
+        return reply(res, 200, renderDetail(detail, renderManagement(detail, possible, formToken), positions));
       }
-      if (params.has('after')) return reply(res, 400, '分页位置无效');
+      if (params.has('after') || params.has('context_after')) return reply(res, 400, '分页位置无效');
       const cursor = params.get('cursor') ?? undefined;
       return reply(res, 200, renderList(view.listTasks(actor, { projectId, cursor })));
     } catch (error) {

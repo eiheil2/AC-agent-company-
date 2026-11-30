@@ -4,6 +4,8 @@ import { types } from 'node:util';
 const VERSION = 1;
 const SCAN_LIMIT = 200;
 const PAGE_LIMIT = 100;
+const CONTEXT_PAGE_LIMIT = 50;
+const CONTEXT_PHASES = new Set(['retrieved', 'prepared', 'handed_to_transport', 'provider_confirmed']);
 const CURSOR_PAYLOAD_BYTES = 129;
 const CURSOR_LENGTH = Math.ceil((12 + CURSOR_PAYLOAD_BYTES + 16) * 4 / 3);
 const BLOCKERS = new Set(['emergency_stop', 'dependency', 'start_gate', 'assignee_policy', 'not_due', 'operating_mode', 'security_quarantine']);
@@ -34,6 +36,18 @@ function integer(value, name, minimum = 0, maximum = Number.MAX_SAFE_INTEGER) {
   if (!Number.isSafeInteger(value) || value < minimum || value > maximum) {
     fail('INVALID', `Invalid ${name}`);
   }
+  return value;
+}
+
+function contextId(value) {
+  if (typeof value !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}$/.test(value)) {
+    fail('INVALID', 'Invalid context reference identity');
+  }
+  return value;
+}
+
+function contextHash(value) {
+  if (typeof value !== 'string' || !/^[a-f0-9]{64}$/.test(value)) fail('INVALID', 'Invalid context reference hash');
   return value;
 }
 
@@ -130,9 +144,10 @@ function cursorCodec() {
  * reads include the project ID for policy evaluation. Ledger status requires `readActions`.
  * inspectScheduling may read the orchestrator's current scheduling_blockers in the snapshot.
  */
-export function createConsoleService(db, { authorize = () => false, inspectScheduling, inspectContextUsage, inspectUsage, clock = Date.now } = {}) {
+export function createConsoleService(db, { authorize = () => false, inspectScheduling, inspectContextUsage,
+  inspectContextReferences, inspectUsage, clock = Date.now } = {}) {
   if (typeof authorize !== 'function' || typeof clock !== 'function' ||
-      [inspectScheduling, inspectContextUsage, inspectUsage].some(hook => hook !== undefined && typeof hook !== 'function')) {
+      [inspectScheduling, inspectContextUsage, inspectContextReferences, inspectUsage].some(hook => hook !== undefined && typeof hook !== 'function')) {
     fail('INVALID', 'Invalid console hooks');
   }
   const cursor = cursorCodec();
@@ -193,6 +208,35 @@ export function createConsoleService(db, { authorize = () => false, inspectSched
       return { status: 'observed', watermark: observation.watermark, invocation_counts: counts };
     } catch {
       return unmeasured().actual_memory_usage;
+    }
+  }
+
+  function contextReferences(actor, projectId, task, after, asOf) {
+    const unavailable = { status: 'unavailable', entries: null, next_after_seq: null };
+    if (!inspectContextReferences || !canRead('readContextUsage', actor, projectId, task)) return unavailable;
+    try {
+      const rows = inspectContextReferences({ actor, projectId, taskId: task.task_id, after });
+      if (types.isPromise(rows)) Promise.prototype.catch.call(rows, () => {});
+      if (!Array.isArray(rows) || rows.length > CONTEXT_PAGE_LIMIT) return unavailable;
+      let previous = after;
+      const entries = Array.from(rows, row => {
+        const seq = integer(row.seq, 'context sequence', previous + 1);
+        previous = seq;
+        if (!CONTEXT_PHASES.has(row.phase) || !Array.isArray(row.references) || row.references.length > 64) {
+          fail('INVALID', 'Invalid context reference observation');
+        }
+        return { seq, attempt_id: contextId(row.attempt_id), invocation_id: contextId(row.invocation_id),
+          phase: row.phase, at: integer(row.at, 'context observation time'),
+          references: Array.from(row.references, ref => ({ memoryId: contextId(ref.memoryId),
+            revision: integer(ref.revision, 'memory revision', 1), contentHash: contextHash(ref.contentHash),
+            ...(row.phase === 'retrieved' ? {} : { messageId: contextId(ref.messageId), messageHash: contextHash(ref.messageHash) }),
+          })) };
+      });
+      return { status: 'observed', entries,
+        next_after_seq: rows.length === CONTEXT_PAGE_LIMIT ? previous : null,
+        freshness: { source: 'context_usage_observations', generated_at: asOf, validity: 'authorized_at_read' } };
+    } catch {
+      return unavailable;
     }
   }
 
@@ -258,11 +302,12 @@ export function createConsoleService(db, { authorize = () => false, inspectSched
       });
     },
 
-    getTaskDetail(actor, { projectId, taskId, afterEventSeq = 0, eventLimit = 50 } = {}) {
+    getTaskDetail(actor, { projectId, taskId, afterEventSeq = 0, afterContextSeq = 0, eventLimit = 50 } = {}) {
       identifier(actor?.principal_id, 'principal ID');
       identifier(projectId, 'project ID');
       identifier(taskId, 'task ID');
       integer(afterEventSeq, 'event cursor');
+      integer(afterContextSeq, 'context cursor');
       integer(eventLimit, 'event limit', 1, PAGE_LIMIT);
       return snapshot(db, () => {
         const task = get(`SELECT ${TASK_COLUMNS} FROM main.ac_task WHERE project_id=? AND task_id=?`, projectId, taskId);
@@ -302,6 +347,7 @@ export function createConsoleService(db, { authorize = () => false, inspectSched
           execution_checkpoint: checkpoint ? { ...checkpoint, durability: 'persisted_locally', current_verification: 'unknown' } : null,
           cost: usageObservation(actor, projectId, taskId),
           actual_memory_usage: contextObservation(actor, projectId, taskId),
+          memory_reference_page: contextReferences(actor, projectId, task, afterContextSeq, asOf),
         };
       });
     },

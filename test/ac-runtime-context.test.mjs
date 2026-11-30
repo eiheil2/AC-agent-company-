@@ -92,6 +92,7 @@ function setUp(t) {
   grant(workerId, 'tasks', ['read', 'start', 'execution_checkpoint', 'context_execution']);
   grant(workerId, 'actions', ['createIntent', 'dispatch', 'recordResult']);
   grant(workerId, 'context_usage', ['record', 'read']);
+  grant(workerId, 'console', ['readTask', 'readContextUsage']);
   grant(workerId, 'memory', ['memory:get']);
   grant(workerId, 'evidence', ['reattest']);
   const { tasks, evidence } = control;
@@ -137,6 +138,10 @@ function setUp(t) {
     withdraw() { store.requestDelete(author, { memory_id: stored.memory_id, expected_revision: stored.revision,
       idempotency_key: 'withdraw-after-send', reason }); },
     denyHandoffObservation() { allowHandoffObservation = false; },
+    revokeContextView() { policy.setGrant(operator, { projectId, principalId: workerId,
+      domain: 'console', action: 'readContextUsage', allow: false, reason }); },
+    revokeUsageRead() { policy.setGrant(operator, { projectId, principalId: workerId,
+      domain: 'context_usage', action: 'read', allow: false, reason }); },
     get sends() { return sends; }, get passedRequest() { return passedRequest; } };
 }
 
@@ -228,4 +233,29 @@ test('failure to save a handoff observation leaves the sent action unknown inste
   assert.deepEqual(f.control.contextUsage.list(f.worker, scope).map(item => item.phase), ['prepared']);
   await assert.rejects(f.control.runtime.invoke(f.worker, { ...f.input, invocationId: 'another-call', adapterRequestId: 'another-request' }));
   assert.equal(f.sends, 1);
+});
+
+test('console reference readback rechecks both source permission and its own scoped grants', async t => {
+  const f = setUp(t);
+  await f.control.runtime.invoke(f.worker, f.input);
+  const before = f.control.console.getTaskDetail(f.worker, scope).memory_reference_page;
+  assert.equal(before.status, 'observed');
+  assert.deepEqual(before.entries.map(entry => entry.references), [[f.reference], [f.reference]]);
+  assert.deepEqual(before.entries.map(entry => entry.phase), ['prepared', 'handed_to_transport']);
+  assert.ok(!JSON.stringify(before).includes('invalidate navigation'));
+  f.withdraw();
+  const after = f.control.console.getTaskDetail(f.worker, scope).memory_reference_page;
+  assert.deepEqual(after.entries.map(entry => entry.seq), before.entries.map(entry => entry.seq));
+  assert.deepEqual(after.entries.map(entry => entry.references), [[], []]);
+  f.revokeContextView();
+  assert.deepEqual(f.control.console.getTaskDetail(f.worker, scope).memory_reference_page,
+    { status: 'unavailable', entries: null, next_after_seq: null });
+
+  const noUsage = setUp(t);
+  await noUsage.control.runtime.invoke(noUsage.worker, noUsage.input);
+  noUsage.revokeUsageRead();
+  const denied = noUsage.control.console.getTaskDetail(noUsage.worker, scope);
+  assert.equal(denied.actual_memory_usage.status, 'unknown');
+  assert.equal(denied.memory_reference_page.status, 'unavailable');
+  assert.equal(denied.memory_reference_page.entries, null);
 });

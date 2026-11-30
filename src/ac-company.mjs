@@ -322,6 +322,7 @@ export function createCompanyControl(db, {
   const console = createConsoleService(db, { clock, authorize: request => allow('console', request),
     inspectScheduling: ({ actor, taskId }) => tasks.getTask(actor, { taskId }).scheduling_blockers,
     inspectContextUsage: ({ actor, projectId, taskId }) => contextUsage.summary(actor, { projectId, taskId }),
+    inspectContextReferences: ({ actor, ...scope }) => contextUsage.list(actor, scope),
     inspectUsage: ({ actor, ...scope }) => usage.getReport(actor, scope),
   });
   function usageBelongsToRoot({ taskId, projectId, rootTaskId, attemptId }) {

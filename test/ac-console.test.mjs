@@ -225,3 +225,60 @@ test('console reports authorized measured cost without treating unknown amounts 
     status: 'unknown', total: null, currency: null, reason: 'cost_source_unavailable',
   });
 });
+
+test('console context references are bounded, metadata-only pages under a separate live grant', t => {
+  const { tasks, createConsole } = createFixture(t);
+  const task = createTask(tasks, 'context-observed');
+  const scope = { projectId: 'demo', taskId: task.task_id };
+  const reference = { memoryId: 'memory-1', revision: 2, contentHash: 'a'.repeat(64),
+    messageId: 'message-1', messageHash: 'b'.repeat(64), content: 'private-memory-body' };
+  const observations = Array.from({ length: 51 }, (_, index) => ({ seq: index + 1, attempt_id: 'attempt-1',
+    invocation_id: `invocation-${index + 1}`, phase: 'prepared', at: 100, references: [reference],
+    prompt: 'private-model-prompt', evidence_ref: 'private-proof' }));
+  let allowed = true;
+  let inspections = 0;
+  const viewer = createConsole(({ action }) => action !== 'readContextUsage' || allowed, {
+    inspectContextReferences({ actor, projectId, taskId, after }) {
+      inspections++;
+      assert.equal(actor, reader);
+      assert.equal(projectId, scope.projectId);
+      assert.equal(taskId, scope.taskId);
+      return observations.filter(entry => entry.seq > after).slice(0, 50);
+    },
+  });
+  const first = viewer.getTaskDetail(reader, scope).memory_reference_page;
+  assert.equal(first.status, 'observed');
+  assert.equal(first.entries.length, 50);
+  assert.equal(first.next_after_seq, 50);
+  assert.equal(first.entries[0].references[0].memoryId, reference.memoryId);
+  assert.equal(first.entries[0].references[0].revision, 2);
+  assert.deepEqual(first.freshness, { source: 'context_usage_observations', generated_at: 100, validity: 'authorized_at_read' });
+  for (const value of ['private-memory-body', 'private-model-prompt', 'private-proof']) {
+    assert.ok(!JSON.stringify(first).includes(value));
+  }
+  const second = viewer.getTaskDetail(reader, { ...scope, afterContextSeq: first.next_after_seq }).memory_reference_page;
+  assert.deepEqual(second.entries.map(entry => entry.seq), [51]);
+  assert.equal(second.next_after_seq, null);
+  allowed = false;
+  assert.deepEqual(viewer.getTaskDetail(reader, scope).memory_reference_page,
+    { status: 'unavailable', entries: null, next_after_seq: null });
+  assert.equal(inspections, 2, 'denied reference views do not invoke the source');
+  assert.throws(() => viewer.getTaskDetail(reader, { ...scope, afterContextSeq: -1 }), { code: 'INVALID' });
+});
+
+test('console withholds malformed, oversized and asynchronous reference sources', async t => {
+  const { tasks, createConsole } = createFixture(t);
+  const task = createTask(tasks, 'malformed-context');
+  const scope = { projectId: 'demo', taskId: task.task_id };
+  const entry = { seq: 1, attempt_id: 'attempt', invocation_id: 'invocation', phase: 'retrieved', at: 100,
+    references: [{ memoryId: 'memory', revision: 1, contentHash: 'a'.repeat(64) }] };
+  const sources = [() => Array(51).fill(entry), () => [{ ...entry, seq: 0 }], () => [entry, entry],
+    () => [{ ...entry, phase: 'model_saw_this' }], () => [{ ...entry, references: [{ ...entry.references[0], memoryId: '<unsafe>' }] }],
+    () => [{ ...entry, references: [{ ...entry.references[0], contentHash: 'bad' }] }],
+    () => [{ ...entry, phase: 'prepared' }], () => Promise.reject(new Error('not available'))];
+  for (const inspectContextReferences of sources) {
+    const page = createConsole(() => true, { inspectContextReferences }).getTaskDetail(reader, scope).memory_reference_page;
+    assert.deepEqual(page, { status: 'unavailable', entries: null, next_after_seq: null });
+  }
+  await new Promise(resolve => setImmediate(resolve));
+});
